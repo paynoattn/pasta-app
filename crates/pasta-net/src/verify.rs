@@ -59,8 +59,6 @@ impl Verifier for TailscaleVerifier {
             }
             let identity = self
                 .tailscale
-                .get()
-                .map_err(|err| err.to_string())?
                 .whois(ip)
                 .await
                 .map_err(|err| err.to_string())?

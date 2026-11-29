@@ -72,7 +72,7 @@ fn hash16(flavors: &pasta_core::clip::Flavors) -> String {
 async fn main() {
     let args = parse();
     let tailscale = Arc::new(LazyTailscale::new());
-    let status = tailscale.get().expect("tailscale CLI").status().await.expect("tailscale status");
+    let status = tailscale.status().await.expect("tailscale status");
     let me_node = status.self_node.expect("this machine on the tailnet");
     let device = DeviceInfo {
         id: DeviceId::random(),

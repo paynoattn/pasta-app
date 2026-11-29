@@ -11,7 +11,7 @@ use pasta_net::tailscale::{Tailscale, is_tailnet_ip};
 
 #[tokio::main]
 async fn main() {
-    let ts = match Tailscale::locate() {
+    let ts = match Tailscale::locate().await {
         Ok(ts) => ts,
         Err(err) => {
             println!("locate: {err}");

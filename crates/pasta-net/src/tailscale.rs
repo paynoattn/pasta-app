@@ -24,20 +24,26 @@ pub const CLI_PATH_ENV: &str = "PASTA_TAILSCALE_CLI";
 /// so an unreachable daemon is reported as such rather than as a timeout.
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `tailscale version` doesn't talk to the daemon and answers in well under a second.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[cfg(windows)]
 const CLI_FILE_NAME: &str = "tailscale.exe";
 #[cfg(not(windows))]
 const CLI_FILE_NAME: &str = "tailscale";
 
-/// Install locations checked after `PATH`, in order.
+/// Install locations checked after `PATH`, in order. The first one that runs wins.
 #[cfg(windows)]
 const KNOWN_CLI_PATHS: &[&str] = &[r"C:\Program Files\Tailscale\tailscale.exe"];
 #[cfg(target_os = "macos")]
 const KNOWN_CLI_PATHS: &[&str] = &[
     // Both the App Store and standalone builds ship the CLI inside the bundle.
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    "/usr/local/bin/tailscale",
+    // Homebrew's `tailscale` formula on Apple silicon.
     "/opt/homebrew/bin/tailscale",
+    // Homebrew on Intel, or the app's "CLI integration" wrapper: a script that runs
+    // the app's binary, so it breaks when the app is removed.
+    "/usr/local/bin/tailscale",
 ];
 #[cfg(all(unix, not(target_os = "macos")))]
 const KNOWN_CLI_PATHS: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailscale", "/usr/sbin/tailscale"];
@@ -46,6 +52,10 @@ const KNOWN_CLI_PATHS: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailsca
 pub enum TailscaleError {
     #[error("the Tailscale CLI was not found; is Tailscale installed?")]
     NotInstalled,
+    /// There is a file where the CLI should be, but it doesn't run (e.g. a
+    /// wrapper script left behind by an uninstalled Tailscale.app).
+    #[error("the Tailscale CLI at {} doesn't run: {reason}", path.display())]
+    Unusable { path: PathBuf, reason: String },
     #[error("the Tailscale service is not reachable; is Tailscale running? ({0})")]
     ServiceUnreachable(String),
     #[error("`tailscale {command}` failed: {stderr}")]
@@ -58,8 +68,6 @@ pub enum TailscaleError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("failed to run the Tailscale CLI: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 /// Handle to the local Tailscale CLI.
@@ -69,21 +77,41 @@ pub struct Tailscale {
 }
 
 impl Tailscale {
-    /// Finds the CLI: [`CLI_PATH_ENV`], then `PATH`, then known install locations.
-    pub fn locate() -> Result<Self, TailscaleError> {
+    /// Finds the CLI: [`CLI_PATH_ENV`] as given, else the first one on `PATH` or in
+    /// a known install location that actually runs (`tailscale version`).
+    pub async fn locate() -> Result<Self, TailscaleError> {
         if let Some(path) = std::env::var_os(CLI_PATH_ENV) {
             let path = PathBuf::from(path);
             return if path.is_file() { Ok(Self::with_cli(path)) } else { Err(TailscaleError::NotInstalled) };
         }
-        let on_path = std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-            .map(|dir| dir.join(CLI_FILE_NAME));
-        on_path
-            .chain(KNOWN_CLI_PATHS.iter().map(PathBuf::from))
-            .find(|candidate| candidate.is_file())
-            .map(Self::with_cli)
-            .ok_or(TailscaleError::NotInstalled)
+        let on_path: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).map(|dir| dir.join(CLI_FILE_NAME)).collect())
+            .unwrap_or_default();
+        let known = KNOWN_CLI_PATHS.iter().map(PathBuf::from);
+        Self::first_working(on_path.into_iter().chain(known).collect(), probe).await
+    }
+
+    /// The first existing candidate that `works`; else why the first existing one didn't.
+    async fn first_working<F: Future<Output = Result<(), String>>>(
+        candidates: Vec<PathBuf>,
+        works: impl Fn(PathBuf) -> F,
+    ) -> Result<Self, TailscaleError> {
+        let mut tried: Vec<PathBuf> = Vec::new();
+        let mut first_failure = None;
+        for candidate in candidates {
+            if tried.contains(&candidate) || !candidate.is_file() {
+                continue;
+            }
+            match works(candidate.clone()).await {
+                Ok(()) => return Ok(Self::with_cli(candidate)),
+                Err(reason) => {
+                    tracing::debug!(cli = %candidate.display(), %reason, "skipping a Tailscale CLI that doesn't run");
+                    first_failure.get_or_insert_with(|| TailscaleError::Unusable { path: candidate.clone(), reason });
+                }
+            }
+            tried.push(candidate);
+        }
+        Err(first_failure.unwrap_or(TailscaleError::NotInstalled))
     }
 
     pub fn with_cli(cli: impl Into<PathBuf>) -> Self {
@@ -127,9 +155,11 @@ impl Tailscale {
             // so it starts as the GUI instead and hangs or prints non-JSON.
             cmd.env("TERM", "dumb");
         }
-        let output = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| TailscaleError::Timeout { command })??;
+        let output = match tokio::time::timeout(CLI_TIMEOUT, cmd.output()).await {
+            Err(_) => return Err(TailscaleError::Timeout { command }),
+            Ok(Err(err)) => return Err(self.unusable(err.to_string())),
+            Ok(Ok(output)) => output,
+        };
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -138,15 +168,46 @@ impl Tailscale {
         if message.is_empty() {
             message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         }
+        if shell_couldnt_run(output.status) {
+            return Err(self.unusable(message));
+        }
         if is_unreachable(&message) {
             return Err(TailscaleError::ServiceUnreachable(message));
         }
         Err(TailscaleError::Command { command, stderr: message })
     }
+
+    fn unusable(&self, reason: String) -> TailscaleError {
+        TailscaleError::Unusable { path: self.cli.clone(), reason }
+    }
+}
+
+/// Runs `tailscale version` to check that `cli` works; doesn't need the daemon.
+async fn probe(cli: PathBuf) -> Result<(), String> {
+    let tailscale = Tailscale::with_cli(cli);
+    match tokio::time::timeout(PROBE_TIMEOUT, tailscale.run("version", ["version"])).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(TailscaleError::Unusable { reason, .. })) => Err(reason),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("`tailscale version` timed out".into()),
+    }
+}
+
+/// Exit codes a shell uses when a script couldn't run its command: 126 (not
+/// executable) and 127 (not found). The CLI itself never exits with them.
+#[cfg(unix)]
+fn shell_couldnt_run(status: std::process::ExitStatus) -> bool {
+    matches!(status.code(), Some(126 | 127))
+}
+
+#[cfg(not(unix))]
+fn shell_couldnt_run(_status: std::process::ExitStatus) -> bool {
+    false
 }
 
 /// A [`Tailscale`] found on first use, so Pasta copes with Tailscale being
-/// installed after it started.
+/// installed after it started, and looked for again once it stops running (the
+/// app was removed, or Homebrew's CLI replaced it).
 #[derive(Debug, Default)]
 pub struct LazyTailscale {
     found: Mutex<Option<Tailscale>>,
@@ -161,15 +222,47 @@ impl LazyTailscale {
         Self { found: Mutex::new(Some(tailscale)) }
     }
 
-    /// The CLI, locating it if it hasn't been found yet.
-    pub fn get(&self) -> Result<Tailscale, TailscaleError> {
-        let mut found = self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tailscale) = found.as_ref() {
-            return Ok(tailscale.clone());
+    /// True once a working CLI has been found (and not lost since).
+    pub fn found(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// `tailscale status`, locating the CLI if needed.
+    pub async fn status(&self) -> Result<Status, TailscaleError> {
+        let result = self.resolve().await?.status().await;
+        self.forget_if_unusable(&result);
+        result
+    }
+
+    /// `tailscale whois`, locating the CLI if needed.
+    pub async fn whois(&self, ip: IpAddr) -> Result<Option<WhoIs>, TailscaleError> {
+        let result = self.resolve().await?.whois(ip).await;
+        self.forget_if_unusable(&result);
+        result
+    }
+
+    async fn resolve(&self) -> Result<Tailscale, TailscaleError> {
+        if let Some(tailscale) = self.lock().clone() {
+            return Ok(tailscale);
         }
-        let tailscale = Tailscale::locate()?;
-        *found = Some(tailscale.clone());
+        let tailscale = Tailscale::locate().await?;
+        *self.lock() = Some(tailscale.clone());
         Ok(tailscale)
+    }
+
+    fn forget_if_unusable<T>(&self, result: &Result<T, TailscaleError>) {
+        if let Err(TailscaleError::Unusable { path, .. }) = result {
+            let mut found = self.lock();
+            // Unless another call already found a different one.
+            if found.as_ref().is_some_and(|tailscale| &tailscale.cli == path) {
+                tracing::info!(cli = %path.display(), "the Tailscale CLI stopped running; looking for it again");
+                *found = None;
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Tailscale>> {
+        self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -497,6 +590,135 @@ mod tests {
         for ip in ["100.63.255.255", "100.128.0.1", "192.168.1.10", "10.0.0.1", "fd7a:115c:a1e1::1", "::1"] {
             assert!(!is_tailnet_ip(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    /// A fresh directory with an empty file for each name.
+    fn files(names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("pasta-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, b"").unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    #[tokio::test]
+    async fn skips_a_cli_that_doesnt_run() {
+        let (dir, paths) = files(&["broken", "working"]);
+        let (broken, working) = (&paths[0], &paths[1]);
+        let tries = std::cell::Cell::new(0);
+        let works = |cli: PathBuf| {
+            tries.set(tries.get() + 1);
+            std::future::ready(if &cli == broken { Err("No such file or directory".to_owned()) } else { Ok(()) })
+        };
+        let candidates = vec![dir.join("missing"), broken.clone(), broken.clone(), working.clone()];
+        let found = Tailscale::first_working(candidates, works).await.unwrap();
+        assert_eq!(found.cli_path(), working);
+        assert_eq!(tries.get(), 2, "missing files aren't run, and each file is tried once");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reports_why_the_first_cli_didnt_run() {
+        let (dir, paths) = files(&["first", "second"]);
+        let err =
+            Tailscale::first_working(paths.clone(), |cli| std::future::ready(Err(format!("bad {}", cli.display()))))
+                .await
+                .unwrap_err();
+        match err {
+            TailscaleError::Unusable { path, reason } => {
+                assert_eq!(path, paths[0]);
+                assert_eq!(reason, format!("bad {}", paths[0].display()));
+            }
+            other => panic!("expected Unusable, got {other:?}"),
+        }
+        let none =
+            Tailscale::first_working(vec![dir.join("missing")], |_| std::future::ready(Ok(()))).await.unwrap_err();
+        assert!(matches!(none, TailscaleError::NotInstalled), "{none:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_only_the_cli_that_stopped_running() {
+        let lazy = LazyTailscale::with(Tailscale::with_cli("/cli/a"));
+        let unusable = |path: &str| -> Result<(), _> {
+            Err(TailscaleError::Unusable { path: path.into(), reason: "gone".into() })
+        };
+        lazy.forget_if_unusable(&Err::<(), _>(TailscaleError::Command { command: "status", stderr: "x".into() }));
+        lazy.forget_if_unusable(&unusable("/cli/b"));
+        assert!(lazy.found(), "other errors and other CLIs don't count");
+        lazy.forget_if_unusable(&unusable("/cli/a"));
+        assert!(!lazy.found());
+    }
+
+    /// Makes `path` an executable shell script. Exec fails with ETXTBSY while another
+    /// thread's fork still holds the write fd, so wait until the script really runs.
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(path).output() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return,
+            }
+        }
+        panic!("{} stayed busy", path.display());
+    }
+
+    /// What the Tailscale.app "CLI integration" leaves behind once the app is gone.
+    #[cfg(unix)]
+    const DANGLING_WRAPPER: &str = "/nonexistent/Tailscale.app/Contents/MacOS/tailscale \"$@\"";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_wrapper_script_is_unusable() {
+        let (dir, paths) = files(&["tailscale"]);
+        write_script(&paths[0], DANGLING_WRAPPER);
+        assert!(probe(paths[0].clone()).await.is_err());
+        let err = Tailscale::with_cli(&paths[0]).status().await.unwrap_err();
+        assert!(matches!(&err, TailscaleError::Unusable { path, .. } if path == &paths[0]), "{err:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The real failure: a dangling wrapper is found before the working CLI.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn locating_skips_a_dangling_wrapper_for_a_working_cli() {
+        let (dir, paths) = files(&["wrapper", "working"]);
+        write_script(&paths[0], DANGLING_WRAPPER);
+        write_script(&paths[1], "[ \"$1\" = version ]");
+        let found = Tailscale::first_working(paths.clone(), probe).await.unwrap();
+        assert_eq!(found.cli_path(), paths[1]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_isnt_a_program_is_unusable() {
+        let (dir, paths) = files(&["tailscale.exe"]);
+        let lazy = LazyTailscale::with(Tailscale::with_cli(&paths[0]));
+        let err = lazy.status().await.unwrap_err();
+        assert!(matches!(&err, TailscaleError::Unusable { .. }), "{err:?}");
+        assert!(!lazy.found());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_cli_is_unusable_and_forgotten() {
+        let missing = std::env::temp_dir().join(format!("pasta-missing-{}", uuid::Uuid::new_v4()));
+        let lazy = LazyTailscale::with(Tailscale::with_cli(&missing));
+        assert!(lazy.found());
+        let err = lazy.status().await.unwrap_err();
+        assert!(matches!(&err, TailscaleError::Unusable { path, .. } if path == &missing), "{err:?}");
+        assert!(!lazy.found());
     }
 
     #[test]

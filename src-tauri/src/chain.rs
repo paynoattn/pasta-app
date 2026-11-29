@@ -288,8 +288,7 @@ impl Runtime {
 
     /// This machine's Tailscale stable id, for its own member record. Empty if Tailscale can't say.
     async fn own_node_id(&self) -> String {
-        let Ok(tailscale) = self.tailscale.get() else { return String::new() };
-        match tokio::time::timeout(Duration::from_secs(3), tailscale.status()).await {
+        match tokio::time::timeout(Duration::from_secs(3), self.tailscale.status()).await {
             Ok(Ok(status)) => status.self_node.map(|node| node.stable_id).unwrap_or_default(),
             _ => String::new(),
         }

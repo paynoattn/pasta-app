@@ -69,7 +69,7 @@ impl Runtime {
     pub fn setup_view(&self) -> SetupView {
         let config = self.config.get();
         let status = self.net_status();
-        let cli_only = tailscale_cli_only();
+        let cli_only = tailscale_cli_only(&self.tailscale);
         let tailscale = match &status.tailnet {
             TailnetState::Starting => TailscaleView { state: "starting", detail: None, address: None, cli_only },
             TailnetState::Unavailable(detail) => {
@@ -110,14 +110,15 @@ const TAILSCALE_APP: &str = "/Applications/Tailscale.app";
 
 /// macOS: the `tailscale` CLI is there but Tailscale.app isn't (Homebrew's
 /// `tailscale` formula, or a source build), so "Open Tailscale" can't work.
+/// Discovery keeps `tailscale` found, so this doesn't run the CLI itself.
 #[cfg(target_os = "macos")]
-fn tailscale_cli_only() -> bool {
-    !std::path::Path::new(TAILSCALE_APP).exists() && pasta_net::tailscale::Tailscale::locate().is_ok()
+fn tailscale_cli_only(tailscale: &pasta_net::tailscale::LazyTailscale) -> bool {
+    !std::path::Path::new(TAILSCALE_APP).exists() && tailscale.found()
 }
 
 /// The app and CLI ship together on Windows; Linux always uses the CLI and says so.
 #[cfg(not(target_os = "macos"))]
-fn tailscale_cli_only() -> bool {
+fn tailscale_cli_only(_tailscale: &pasta_net::tailscale::LazyTailscale) -> bool {
     false
 }
 

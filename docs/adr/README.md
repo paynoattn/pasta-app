@@ -20,3 +20,4 @@ Short records of decisions that shape Pasta, newest last. Copy
 | [0013](0013-windows-ipc-types-and-the-mac-panel.md)      | Windows, generated IPC types, native panel on macOS      | Accepted |
 | [0014](0014-app-identifier.md)                           | App identifier `com.kingdomworks.pasta`                  | Accepted |
 | [0015](0015-kde-klipper.md)                              | KDE Plasma: Wayland data-control, Klipper keeps history  | Accepted |
+| [0016](0016-first-tailscale-cli-that-runs.md)            | Use the first Tailscale CLI that runs                    | Accepted |

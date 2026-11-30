@@ -461,8 +461,7 @@ async fn device_name(configured: Option<&str>, tailscale: &LazyTailscale) -> Str
     if let Some(name) = configured.filter(|name| !name.trim().is_empty()) {
         return name.to_owned();
     }
-    if let Ok(tailscale) = tailscale.get()
-        && let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(5), tailscale.status()).await
+    if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(5), tailscale.status()).await
         && let Some(me) = status.self_node.filter(|me| !me.name.is_empty())
     {
         return me.name;

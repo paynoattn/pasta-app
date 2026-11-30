@@ -65,11 +65,7 @@ impl TailscaleDiscovery {
 impl Discovery for TailscaleDiscovery {
     fn snapshot(&self, port: u16) -> BoxFuture<'_, DiscoverySnapshot> {
         Box::pin(async move {
-            let status = match self.tailscale.get() {
-                Ok(tailscale) => tailscale.status().await,
-                Err(err) => Err(err),
-            };
-            match status {
+            match self.tailscale.status().await {
                 Ok(status) if status.is_running() => {
                     let listen = status
                         .self_node

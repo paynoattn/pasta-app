@@ -147,7 +147,19 @@ describe("parseMinisignPublicKey", () => {
   it("parses a raw two-line .pub file and tolerates surrounding whitespace", () => {
     const keys = makeKeys();
     expect(parseMinisignPublicKey(keys.publicKeyFile).keyId.equals(keys.keyId)).toBe(true);
+    expect(parseMinisignPublicKey(`\uFEFF${keys.publicKeyFile}`).keyId.equals(keys.keyId)).toBe(
+      true,
+    );
+    expect(parseMinisignPublicKey(`\n\n${keys.publicKeyFile}`).keyId.equals(keys.keyId)).toBe(true);
     expect(parseMinisignPublicKey(`\n  ${keys.publicKey}  \n`).keyId.equals(keys.keyId)).toBe(true);
+  });
+
+  it("rejects trailing spaces or tabs on a raw .pub payload line", () => {
+    const keys = makeKeys();
+    const padded = keys.publicKeyFile.replace(/\n$/, " \t\n");
+    expect(() => parseMinisignPublicKey(padded)).toThrow(
+      "Invalid base64 encoding for public key payload",
+    );
   });
 
   it("rejects an empty key", () => {

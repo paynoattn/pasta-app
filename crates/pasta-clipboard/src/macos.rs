@@ -112,17 +112,22 @@ impl MacClipboard {
                 // Keeps the item off Universal Clipboard (#41): only this Mac sees it.
                 pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
             }
-            let ok =
-                pasteboard.setString_forType(&NSString::from_str(&flavors.plain), unsafe { NSPasteboardTypeString });
+            // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
+            let string_type = unsafe { NSPasteboardTypeString };
+            let ok = pasteboard.setString_forType(&NSString::from_str(&flavors.plain), string_type);
             if !ok {
                 return Err(ClipboardError::Os("NSPasteboard refused the text".into()));
             }
             if let Some(html) = &flavors.html {
-                pasteboard.setString_forType(&NSString::from_str(html), unsafe { NSPasteboardTypeHTML });
+                // SAFETY: `NSPasteboardTypeHTML` is an immutable AppKit constant extern static.
+                let html_type = unsafe { NSPasteboardTypeHTML };
+                pasteboard.setString_forType(&NSString::from_str(html), html_type);
             }
             if let Some(rtf) = &flavors.rtf {
                 let data = NSData::with_bytes(rtf.as_bytes());
-                pasteboard.setData_forType(Some(&data), unsafe { NSPasteboardTypeRTF });
+                // SAFETY: `NSPasteboardTypeRTF` is an immutable AppKit constant extern static.
+                let rtf_type = unsafe { NSPasteboardTypeRTF };
+                pasteboard.setData_forType(Some(&data), rtf_type);
             }
             pasteboard.setString_forType(&NSString::from_str("1"), &NSString::from_str(MARKER_TYPE));
             if kind == WriteKind::Concealed {
@@ -199,14 +204,18 @@ fn read(pasteboard: &NSPasteboard, options: &AdapterOptions) -> Option<LocalCopy
         tracing::debug!("skipped a copy from a password-manager extension");
         return None;
     }
-    let plain = pasteboard.stringForType(unsafe { NSPasteboardTypeString })?.to_string();
+    // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
+    let string_type = unsafe { NSPasteboardTypeString };
+    let plain = pasteboard.stringForType(string_type)?.to_string();
     if plain.is_empty() {
         return None;
     }
-    let html = pasteboard.stringForType(unsafe { NSPasteboardTypeHTML }).map(|html| html.to_string());
-    let rtf = pasteboard
-        .dataForType(unsafe { NSPasteboardTypeRTF })
-        .map(|data| String::from_utf8_lossy(&data.to_vec()).into_owned());
+    // SAFETY: `NSPasteboardTypeHTML` is an immutable AppKit constant extern static.
+    let html_type = unsafe { NSPasteboardTypeHTML };
+    let html = pasteboard.stringForType(html_type).map(|html| html.to_string());
+    // SAFETY: `NSPasteboardTypeRTF` is an immutable AppKit constant extern static.
+    let rtf_type = unsafe { NSPasteboardTypeRTF };
+    let rtf = pasteboard.dataForType(rtf_type).map(|data| String::from_utf8_lossy(&data.to_vec()).into_owned());
     Some(LocalCopy { flavors: Flavors { plain, html, rtf }, source_app })
 }
 
@@ -251,8 +260,9 @@ pub(crate) fn running_apps() -> Vec<SourceApp> {
 pub(crate) fn frontmost_window_pid() -> Option<i32> {
     let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
-    // A CFArray of CFDictionary is toll-free bridged to NSArray<NSDictionary>; `windows`
-    // keeps it alive for the borrow. Ordered front to back.
+    // SAFETY: `CGWindowListCopyWindowInfo` returns a CFArray of CFDictionary, which is
+    // toll-free bridged to `NSArray<NSDictionary>`; `windows` keeps it alive for this borrow.
+    // Ordered front to back.
     let windows: &NSArray<NSDictionary<NSString, AnyObject>> =
         unsafe { &*CFRetained::as_ptr(&windows).as_ptr().cast() };
     let own_pid = i32::try_from(std::process::id()).unwrap_or_default();

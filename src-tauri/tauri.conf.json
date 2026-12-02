@@ -30,8 +30,26 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE"
+    },
     "shortDescription": "Clipboard sync across your devices over Tailscale",
     "longDescription": "Pasta sends what you copy to your other Macs, PCs and KDE desktops over your Tailscale network, end-to-end encrypted, so it shows up in their clipboard history.",
+    "macOS": {
+      "entitlements": "entitlements.plist",
+      "hardenedRuntime": true,
+      "minimumSystemVersion": "13.0"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/hooks.nsh"
+      }
+    },
     "linux": {
       "deb": {
         "depends": ["tailscale"],

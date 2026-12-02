@@ -49,6 +49,7 @@ mod probe {
     }
 
     pub fn run() -> Result<()> {
+        // SAFETY: Initializes the WinRT STA apartment once for the probe's main thread.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
 
         let history = Clipboard::IsHistoryEnabled()?;
@@ -207,16 +208,20 @@ mod probe {
     /// Replaces the clipboard with `text` plus extra registered formats.
     fn write_win32(text: &str, extra: &[(&str, Vec<u8>)]) -> Result<()> {
         open_clipboard()?;
-        let result = (|| unsafe {
-            EmptyClipboard()?;
-            let wide: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-            set_data(u32::from(CF_UNICODETEXT.0), &wide)?;
-            for (name, bytes) in extra {
-                let format = RegisterClipboardFormatW(&HSTRING::from(*name));
-                set_data(format, bytes)?;
+        let result = (|| {
+            // SAFETY: Clipboard is open on this thread via `open_clipboard()?` and closed below.
+            unsafe {
+                EmptyClipboard()?;
+                let wide: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                set_data(u32::from(CF_UNICODETEXT.0), &wide)?;
+                for (name, bytes) in extra {
+                    let format = RegisterClipboardFormatW(&HSTRING::from(*name));
+                    set_data(format, bytes)?;
+                }
+                Ok(())
             }
-            Ok(())
         })();
+        // SAFETY: Paired with `open_clipboard()?` above.
         unsafe { CloseClipboard()? };
         result
     }
@@ -225,6 +230,7 @@ mod probe {
     fn open_clipboard() -> Result<()> {
         let mut attempt = 0;
         loop {
+            // SAFETY: `OpenClipboard(None)` associates the clipboard lock with the current task.
             match unsafe { OpenClipboard(None) } {
                 Ok(()) => return Ok(()),
                 Err(err) if attempt >= 10 => return Err(err),
@@ -237,9 +243,16 @@ mod probe {
     }
 
     unsafe fn set_data(format: u32, bytes: &[u8]) -> Result<()> {
+        // SAFETY: Caller holds the clipboard open. `GlobalAlloc` allocates at least `bytes.len()`
+        // bytes, `GlobalLock` returns a non-null writable pointer (checked below), we copy
+        // `bytes.len()` bytes into the disjoint allocation, unlock it, and transfer ownership to
+        // the clipboard via `SetClipboardData`.
         unsafe {
             let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
             let target = GlobalLock(memory).cast::<u8>();
+            if target.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
             // Returns an "error" with code 0 once the lock count reaches zero.
             let _ = GlobalUnlock(memory);

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS hardened-runtime entitlements (#56).
+  Pasta is intentionally unsandboxed (no com.apple.security.app-sandbox):
+  it spawns the Tailscale CLI (ADR 0002), accesses the login keychain, and uses
+  macOS Accessibility (AXIsProcessTrustedWithOptions / CGEventPost) for Cmd+V paste.
+  No JIT, unsigned executable memory, or disabled library validation is needed.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

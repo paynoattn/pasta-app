@@ -2,6 +2,7 @@
   "name": "pasta-app",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@12.15.0",
   "scripts": {
@@ -13,9 +14,10 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run",
+    "check:versions": "node scripts/check-versions.mjs",
     "lint:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace",
-    "check": "tsc --noEmit && eslint . && prettier --check . && vitest run && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+    "check": "node scripts/check-versions.mjs && tsc --noEmit && eslint . && prettier --check . && vitest run && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.4",

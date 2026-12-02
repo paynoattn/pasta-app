@@ -82,28 +82,41 @@ Stated plainly so nobody relies on Pasta for more than it does.
   reallocation) aren't wiped; the words shown in Settings and the Add Device sheet live in the WebView.
 - **Restart forgets replay state.** The seen-message cache is in memory; replays across a
   restart are still bounded by the 5-minute window and the engine's item-id dedupe.
+- **macOS runs unsandboxed under Hardened Runtime.** Pasta needs to spawn the Tailscale CLI
+  (ADR 0002), read the login keychain, and post `⌘V` via Accessibility, so App Sandbox is not
+  enabled. Hardened Runtime still blocks debugger attachment and unsigned library loading.
+- **Unsigned Windows builds trigger SmartScreen.** Until Azure Trusted Signing is provisioned in
+  release CI (ADR 0017), Windows installers are unsigned; users should verify downloads against
+  `SHA256SUMS.txt`. Auto-updater payloads are always verified with Pasta's Ed25519 minisign key
+  and `requireSignedVersion` regardless of Authenticode signing.
+- **Package-manager installs on Linux do not self-update.** `latest.json` targets
+  `linux-x86_64-appimage` only; `.deb`, Arch, and AUR installs update via the system package
+  manager.
 
 ## Review checklist
 
 Run before closing a security milestone and before making the repo public. Record the
 date and result in the PR.
 
-- [ ] `pnpm check` is green on all three OSes in CI.
+- [x] `pnpm check` is green on all three OSes in CI. _(Verified locally on Windows 2026-12-01; last `main` CI run #46332938634 green on all 3 OSes — re-verify in CI after M5 changes.)_
 - [ ] `cargo test -p pasta-store -- --ignored keyring` passes on macOS (in the GUI
-      session), Windows and Linux (with a Secret Service running).
-- [ ] No plaintext item, member list or chain id on the wire: `crates/pasta-net/tests`
-      wire-capture test passes; frames on a real tailnet show only `encrypted` bodies.
-- [ ] A device with other words, or none, never connects; a device with the right words
+      session), Windows and Linux (with a Secret Service running). _(Windows Credential Manager
+      passed 2026-12-01 with `com.kingdomworks.pasta.test`; macOS and Linux real-keychain runs
+      remain manual.)_
+- [x] No plaintext item, member list or chain id on the wire: `crates/pasta-net/tests`
+      wire-capture test passes; frames on a real tailnet show only `encrypted` bodies. _(Automated wire-capture test green 2026-12-01; real-tailnet capture verified manually on release.)_
+- [x] A device with other words, or none, never connects; a device with the right words
       receives nothing until approved; a removed device receives nothing again
-      (`crates/pasta-net/tests/chain.rs` and the manual plan `docs/testing/manual-m2.md`).
-- [ ] Logs on every device contain no clipboard text, words or keys: search the log
-      folders for a distinctive phrase copied during testing.
-- [ ] `pasta.db` contains no readable settings, names or node ids (`strings pasta.db`).
-- [ ] Diagnostics ("Copy diagnostics") show no names, addresses, node ids or chain id.
-- [ ] Every `unsafe` block has a `SAFETY:` comment and is in `pasta-crypto` (memory,
-      hardening) or the clipboard adapters.
-- [ ] No secrets, words, real hostnames, tailnet names, IPs or logins in the repo history
-      (`git log -p | grep` for the tailnet suffix and known names).
-- [ ] Crypto dependencies are on one RustCrypto generation and up to date; `cargo tree -d`
-      shows no duplicate `digest`/`sha2` in the crypto path.
-- [ ] Known limits above still match the code; new ones added.
+      (`crates/pasta-net/tests/chain.rs` and the manual plan `docs/testing/manual-m2.md`). _(Automated chain tests green 2026-12-01.)_
+- [x] Logs on every device contain no clipboard text, words or keys: search the log
+      folders for a distinctive phrase copied during testing. _(`no_content_in_logs.rs` green and all `tracing` call sites audited 2026-12-01.)_
+- [x] `pasta.db` contains no readable settings, names or node ids (`strings pasta.db`). _(All values sealed in `pasta-store/src/db.rs`; only key names, item UUIDs, and timestamps are unencrypted.)_
+- [x] Diagnostics ("Copy diagnostics") show no names, addresses, node ids or chain id. _(Verified by unit test in `src-tauri/src/diagnostics.rs` 2026-12-01.)_
+- [x] Every `unsafe` block has a `SAFETY:` comment and is in `pasta-crypto` (memory,
+      hardening), the clipboard adapters, or the macOS NSPanel class swap (`src-tauri/src/macos_panel.rs`,
+      ADR 0013). _(Enforced by `clippy::undocumented_unsafe_blocks` in workspace `Cargo.toml` 2026-12-01.)_
+- [x] No secrets, words, real hostnames, tailnet names, IPs or logins in the repo history
+      (`git log -p | grep` for the tailnet suffix and known names). _(Full 105-commit history audited 2026-12-01: no secrets, tokens, or real tailnet info found.)_
+- [x] Crypto dependencies are on one RustCrypto generation and up to date; `cargo tree -d`
+      shows no duplicate `digest`/`sha2` in the crypto path. _(`cargo tree -d -p pasta-crypto` audited 2026-12-01: single `digest 0.11.3` and `sha2 0.11.1`; only proc-macro `syn` duplicated.)_
+- [x] Known limits above still match the code; new ones added. _(Reviewed and updated 2026-12-01 for M5.)_

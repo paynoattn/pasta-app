@@ -23,10 +23,12 @@ winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passi
 ```sh
 pnpm install
 pnpm tauri dev        # run the app
-pnpm check            # everything CI runs: typecheck, lint, tests, rustfmt, clippy, cargo test
+pnpm check            # everything CI runs: version check, typecheck, lint, tests, rustfmt, clippy, cargo test
 pnpm format           # prettier --write
 cargo fmt --all
 ```
+
+See [releasing.md](releasing.md) for signing secrets, tagging, and publishing releases.
 
 ## Layout
 
@@ -181,4 +183,5 @@ New-NetFirewallRule -DisplayName "Pasta (Tailscale)" -Direction Inbound -Action 
   -Protocol TCP -LocalPort 47820 -InterfaceAlias Tailscale -Program "<path to pasta-app.exe>"
 ```
 
-The installer (#57) should add this rule itself.
+Because the Windows NSIS installer runs per-user without elevation (ADR 0017), it cannot add this
+rule automatically; accept Windows' first-run firewall prompt or run the command above.

@@ -1,0 +1,519 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional vX.Y.Z tag for a dry-run build (does not publish a GitHub Release)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      pub_date: ${{ steps.meta.outputs.pub_date }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Verify versions and generate release notes
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            VERSION="$(node scripts/check-versions.mjs --tag "$TAG")"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+            VERSION="$(node scripts/check-versions.mjs --tag "$TAG")"
+          else
+            VERSION="$(node scripts/check-versions.mjs)"
+            TAG="v${VERSION}"
+          fi
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          PUB_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
+          node scripts/release-notes.mjs --tag "$TAG" --repo "$REPO" --out release-notes.md
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "pub_date=$PUB_DATE" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS universal
+            os: macos-latest
+            bundles: app,dmg
+            target: universal-apple-darwin
+            artifact_name: release-macos
+          - label: Windows x64
+            os: windows-latest
+            bundles: nsis
+            target: ""
+            artifact_name: release-windows
+          - label: Linux x64
+            os: ubuntu-latest
+            bundles: deb,appimage
+            target: ""
+            artifact_name: release-linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Check updater signing configuration
+        id: updater
+        shell: bash
+        env:
+          HAS_PRIVKEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_PUBKEY: ${{ (vars.PASTA_UPDATER_PUBKEY != '') || (secrets.PASTA_UPDATER_PUBKEY != '') }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_PRIVKEY" = "true" ] && [ "$HAS_PUBKEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_PRIVKEY" = "false" ] && [ "$HAS_PUBKEY" = "false" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Updater signing secrets are not configured; building without updater artifacts."
+          else
+            echo "::error::Both TAURI_SIGNING_PRIVATE_KEY and PASTA_UPDATER_PUBKEY must be set together."
+            exit 1
+          fi
+
+      - name: Set up macOS signing and notarization
+        id: macos_sign
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          COUNT=0
+          for v in "$APPLE_CERTIFICATE" "$APPLE_CERTIFICATE_PASSWORD" "$APPLE_API_KEY" "$APPLE_API_KEY_ID" "$APPLE_API_ISSUER"; do
+            [ -n "$v" ] && COUNT=$((COUNT + 1))
+          done
+          if [ "$COUNT" -eq 0 ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Apple signing secrets are not configured; building unsigned macOS bundle."
+            exit 0
+          fi
+          if [ "$COUNT" -ne 5 ]; then
+            echo "::error::Partial Apple signing config detected. Set all of APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER."
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/pasta-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          API_KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="$(printf '%s' "$kc" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            IDENTITY="$APPLE_SIGNING_IDENTITY"
+          else
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No Developer ID Application signing identity found in imported certificate."
+            exit 1
+          fi
+
+          printf '%s\n' "$APPLE_API_KEY" > "$API_KEY_PATH"
+          chmod 600 "$API_KEY_PATH"
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "api_key_path=$API_KEY_PATH" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Windows Azure Trusted Signing
+        id: windows_sign
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT || secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT || secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_CERT_PROFILE || secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+        run: |
+          $values = @(
+            $env:AZURE_CLIENT_ID,
+            $env:AZURE_CLIENT_SECRET,
+            $env:AZURE_TENANT_ID,
+            $env:AZURE_TRUSTED_SIGNING_ENDPOINT,
+            $env:AZURE_TRUSTED_SIGNING_ACCOUNT,
+            $env:AZURE_TRUSTED_SIGNING_CERT_PROFILE
+          )
+          $setCount = ($values | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+          if ($setCount -eq 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
+            Write-Output "::notice::Azure Trusted Signing secrets are not configured; building unsigned Windows installer."
+            exit 0
+          }
+          if ($setCount -ne 6) {
+            Write-Error "Partial Azure Trusted Signing config detected. Set all 6 AZURE_* credentials/parameters."
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
+
+      - name: Set up .NET for Azure Trusted Signing
+        if: runner.os == 'Windows' && steps.windows_sign.outputs.enabled == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Microsoft sign CLI
+        if: runner.os == 'Windows' && steps.windows_sign.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          dotnet tool install -g sign --version 0.9.1-beta.26552.4
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $HOME ".dotnet\tools")
+
+      - name: Write release Tauri config overlay
+        id: overlay
+        shell: bash
+        env:
+          UPDATER_ENABLED: ${{ steps.updater.outputs.enabled }}
+          PASTA_UPDATER_PUBKEY: ${{ vars.PASTA_UPDATER_PUBKEY || secrets.PASTA_UPDATER_PUBKEY }}
+          WINDOWS_SIGN_ENABLED: ${{ steps.windows_sign.outputs.enabled || 'false' }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT || secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT || secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_CERT_PROFILE || secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+        run: |
+          set -euo pipefail
+          OVERLAY_PATH="$RUNNER_TEMP/tauri.release.json"
+          node -e '
+            const fs = require("node:fs");
+            const cfg = {};
+            if (process.env.UPDATER_ENABLED === "true") {
+              cfg.bundle = { ...(cfg.bundle ?? {}), createUpdaterArtifacts: true };
+              cfg.plugins = {
+                updater: {
+                  pubkey: process.env.PASTA_UPDATER_PUBKEY
+                }
+              };
+            }
+            if (process.env.WINDOWS_SIGN_ENABLED === "true") {
+              const endpoint = process.env.AZURE_TRUSTED_SIGNING_ENDPOINT;
+              const account = process.env.AZURE_TRUSTED_SIGNING_ACCOUNT;
+              const profile = process.env.AZURE_TRUSTED_SIGNING_CERT_PROFILE;
+              cfg.bundle = {
+                ...(cfg.bundle ?? {}),
+                windows: {
+                  signCommand: `sign code artifact-signing --timestamp-url http://timestamp.acs.microsoft.com --artifact-signing-endpoint ${endpoint} --artifact-signing-account ${account} --artifact-signing-certificate-profile ${profile} %1`
+                }
+              };
+            }
+            if (Object.keys(cfg).length > 0) {
+              fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
+            }
+          ' "$OVERLAY_PATH"
+          if [ -f "$OVERLAY_PATH" ]; then
+            echo "path=$OVERLAY_PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Tauri bundle
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          TARGET: ${{ matrix.target }}
+          OVERLAY_PATH: ${{ steps.overlay.outputs.path }}
+          UPDATER_ENABLED: ${{ steps.updater.outputs.enabled }}
+          MACOS_SIGN_ENABLED: ${{ steps.macos_sign.outputs.enabled || 'false' }}
+          WINDOWS_SIGN_ENABLED: ${{ steps.windows_sign.outputs.enabled || 'false' }}
+          PASTA_UPDATER_PUBKEY: ${{ vars.PASTA_UPDATER_PUBKEY || secrets.PASTA_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ steps.macos_sign.outputs.identity }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_PATH: ${{ steps.macos_sign.outputs.api_key_path }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$UPDATER_ENABLED" != "true" ]; then
+            unset PASTA_UPDATER_PUBKEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+          fi
+          if [ "$MACOS_SIGN_ENABLED" != "true" ]; then
+            unset APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_ISSUER
+          fi
+          if [ "$WINDOWS_SIGN_ENABLED" != "true" ]; then
+            unset AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID
+          fi
+          ARGS=(tauri build --bundles "$BUNDLES")
+          if [ -n "$TARGET" ]; then
+            ARGS+=(--target "$TARGET")
+          fi
+          if [ -n "$OVERLAY_PATH" ]; then
+            ARGS+=(--config "$OVERLAY_PATH")
+          fi
+          pnpm "${ARGS[@]}"
+
+      - name: Verify macOS signature, notarize and staple DMG
+        if: runner.os == 'macOS' && steps.macos_sign.outputs.enabled == 'true'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ steps.macos_sign.outputs.identity }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_PATH: ${{ steps.macos_sign.outputs.api_key_path }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          BUNDLE_DIR="target/universal-apple-darwin/release/bundle"
+          APP_PATH="$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app bundle found under $BUNDLE_DIR/macos"
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=4 "$APP_PATH" 2>&1 | grep -q 'flags=.*runtime'
+          xcrun stapler validate "$APP_PATH"
+
+          DMGS=("$BUNDLE_DIR"/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -eq 0 ]; then
+            echo "::error::No .dmg bundle found under $BUNDLE_DIR/dmg"
+            exit 1
+          fi
+          for DMG in "${DMGS[@]}"; do
+            if ! xcrun stapler validate "$DMG" >/dev/null 2>&1; then
+              codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+              xcrun notarytool submit "$DMG" \
+                --key "$APPLE_API_KEY_PATH" \
+                --key-id "$APPLE_API_KEY_ID" \
+                --issuer "$APPLE_API_ISSUER" \
+                --wait
+              xcrun stapler staple "$DMG"
+            fi
+            xcrun stapler validate "$DMG"
+          done
+
+      - name: Clean up macOS signing credentials
+        if: always() && runner.os == 'macOS' && steps.macos_sign.outputs.enabled == 'true'
+        shell: bash
+        env:
+          KEYCHAIN_PATH: ${{ steps.macos_sign.outputs.keychain_path }}
+          API_KEY_PATH: ${{ steps.macos_sign.outputs.api_key_path }}
+        run: |
+          if [ -n "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$API_KEY_PATH" "$RUNNER_TEMP/developer-id.p12"
+
+      - name: Verify Windows Authenticode signature
+        if: runner.os == 'Windows' && steps.windows_sign.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem -Path "target\release\bundle\nsis" -Filter "*-setup.exe"
+          if ($installers.Count -eq 0) {
+            Write-Error "No NSIS installer found to verify"
+            exit 1
+          }
+          foreach ($file in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            if ($sig.Status -ne "Valid") {
+              Write-Error "Invalid Authenticode signature on $($file.Name): $($sig.Status) ($($sig.StatusMessage))"
+              exit 1
+            }
+          }
+
+      - name: Collect distributable artifacts
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [ -n "$TARGET" ]; then
+            BUNDLE_DIR="target/$TARGET/release/bundle"
+          else
+            BUNDLE_DIR="target/release/bundle"
+          fi
+          OUT_DIR="$RUNNER_TEMP/dist-assets"
+          mkdir -p "$OUT_DIR"
+          FILES=(
+            "$BUNDLE_DIR"/dmg/*.dmg
+            "$BUNDLE_DIR"/macos/*.app.tar.gz
+            "$BUNDLE_DIR"/macos/*.app.tar.gz.sig
+            "$BUNDLE_DIR"/nsis/*-setup.exe
+            "$BUNDLE_DIR"/nsis/*-setup.exe.sig
+            "$BUNDLE_DIR"/deb/*.deb
+            "$BUNDLE_DIR"/appimage/*.AppImage
+            "$BUNDLE_DIR"/appimage/*.AppImage.sig
+          )
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No distributable artifacts found under $BUNDLE_DIR"
+            exit 1
+          fi
+          cp "${FILES[@]}" "$OUT_DIR/"
+          ls -la "$OUT_DIR"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/dist-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Create draft GitHub Release
+    needs: [prepare, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+      - name: Assemble release assets, checksums and updater manifest
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUB_DATE: ${{ needs.prepare.outputs.pub_date }}
+          REPO: ${{ github.repository }}
+          PASTA_UPDATER_PUBKEY: ${{ vars.PASTA_UPDATER_PUBKEY || secrets.PASTA_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for dir in downloaded-artifacts/release-macos downloaded-artifacts/release-windows downloaded-artifacts/release-linux; do
+            if [ -d "$dir" ]; then
+              cp "$dir"/* release-assets/
+            fi
+          done
+
+          if ls release-assets/*.sig >/dev/null 2>&1; then
+            if [ -z "$PASTA_UPDATER_PUBKEY" ]; then
+              echo "::error::Signed updater artifacts found but PASTA_UPDATER_PUBKEY is unset."
+              exit 1
+            fi
+            node scripts/generate-latest-json.mjs \
+              --version "$VERSION" \
+              --tag "$TAG" \
+              --repo "$REPO" \
+              --pub-date "$PUB_DATE" \
+              --pubkey "$PASTA_UPDATER_PUBKEY" \
+              --notes-file downloaded-artifacts/release-notes/release-notes.md \
+              --artifacts-dir release-assets \
+              --out release-assets/latest.json
+          else
+            echo "::notice::No .sig files found; skipping latest.json generation."
+          fi
+
+          (
+            cd release-assets
+            sha256sum -- * > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          ls -la release-assets
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES="downloaded-artifacts/release-notes/release-notes.md"
+          if IS_DRAFT="$(gh release view "$TAG" --json isDraft -q '.isDraft' 2>/dev/null)"; then
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "::error::Release $TAG is already published; refusing to overwrite published release assets."
+              exit 1
+            fi
+            EXISTING_ASSETS="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+            while IFS= read -r existing; do
+              if [ -n "$existing" ] && [ ! -f "release-assets/$existing" ]; then
+                gh release delete-asset "$TAG" "$existing" --yes
+              fi
+            done <<< "$EXISTING_ASSETS"
+            gh release edit "$TAG" --title "Pasta $TAG" --notes-file "$NOTES"
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* \
+              --draft \
+              --title "Pasta $TAG" \
+              --notes-file "$NOTES" \
+              "${EXTRA_ARGS[@]}"
+          fi

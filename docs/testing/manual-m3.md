@@ -11,6 +11,12 @@ throwaway text.
       toggles, light and dark following the OS (switch it while Pasta runs).
 - [ ] Settings search finds "expiry", "words", "login" and jumps to the section.
 - [ ] Closing Settings hides it; Pasta keeps running in the tray / menu bar.
+- [ ] Windows: open Settings, setup and the tray flyout. None adds a Pasta button to the
+      taskbar; Pasta shows only in the system tray.
+- [ ] Windows: minimize Settings (or setup), then open it again from the tray. It comes
+      back, still with no taskbar button. Alt+Tab to it brings no button back.
+- [ ] The app icon shows the new logo in the tray / menu bar, the installer and (macOS)
+      Finder, and is legible at 16 px.
 
 ## Devices and remote settings (#30, #31, #32)
 

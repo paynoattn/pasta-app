@@ -97,9 +97,9 @@ pub fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Shows a window without a taskbar button on Windows, where Pasta lives in the
-/// tray only. Windows adds the button each time a window is shown, so leaving it
-/// out once, when the window is created, isn't enough.
+/// Shows and restores a window, without a taskbar button on Windows, where Pasta
+/// lives in the tray only. Windows adds the button each time a window is shown, so
+/// leaving it out once, when the window is created, isn't enough.
 fn show(window: &WebviewWindow) {
     let _ = window.show();
     let _ = window.unminimize();

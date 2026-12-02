@@ -3085,6 +3085,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "windows-registry",
  "zbus",
  "zeroize",
 ]

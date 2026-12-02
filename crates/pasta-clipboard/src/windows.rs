@@ -101,6 +101,8 @@ impl WindowsClipboard {
             .map_err(|_| ClipboardError::Stopped)?
             .send(job(reply_tx))
             .map_err(|_| ClipboardError::Stopped)?;
+        // SAFETY: `self.hwnd` is the message-only window owned by the live STA thread;
+        // `PostMessageW` is thread-safe and `WM_JOB` carries no pointer payload.
         unsafe { PostMessageW(Some(hwnd(self.hwnd)), WM_JOB, WPARAM(0), LPARAM(0)) }
             .map_err(|err| ClipboardError::Os(err.message()))?;
         reply_rx.recv_timeout(JOB_TIMEOUT).map_err(|_| ClipboardError::Os("clipboard thread did not answer".into()))
@@ -109,6 +111,7 @@ impl WindowsClipboard {
 
 impl Drop for WindowsClipboard {
     fn drop(&mut self) {
+        // SAFETY: `PostMessageW` is thread-safe and safely fails if the window already closed.
         let _ = unsafe { PostMessageW(Some(hwnd(self.hwnd)), WM_STOP, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.lock().ok().and_then(|mut thread| thread.take()) {
             let _ = thread.join();
@@ -165,7 +168,10 @@ struct Formats {
 
 impl Formats {
     fn register() -> Self {
-        let register = |name: PCWSTR| unsafe { RegisterClipboardFormatW(name) };
+        let register = |name: PCWSTR| {
+            // SAFETY: Every caller passes a null-terminated UTF-16 `w!(...)` literal.
+            unsafe { RegisterClipboardFormatW(name) }
+        };
         Self {
             html: register(w!("HTML Format")),
             exclude: register(w!("ExcludeClipboardContentFromMonitorProcessing")),
@@ -197,6 +203,7 @@ fn run_thread(
     options: Options,
     ready: Sender<Result<isize, ClipboardError>>,
 ) {
+    // SAFETY: Called once at STA thread startup; paired with cleanup before the thread exits.
     let window = unsafe { create_window() };
     let hwnd = match window {
         Ok(hwnd) => hwnd,
@@ -206,17 +213,22 @@ fn run_thread(
         }
     };
     let formats = Formats::register();
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let own_pid = unsafe { GetCurrentProcessId() };
     STATE.with(|state| *state.borrow_mut() = Some(ThreadState { hwnd, jobs, sink, options, formats, own_pid }));
     let _ = ready.send(Ok(hwnd.0 as isize));
 
     let mut msg = MSG::default();
+    // SAFETY: `msg` is a valid stack-allocated `MSG`; called on the STA thread owning `hwnd`.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        // SAFETY: `msg` was just populated by `GetMessageW` on this thread.
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
+    // SAFETY: `hwnd` was created and registered by `create_window` on this thread, and
+    // `RoInitialize` succeeded before entering the message loop.
     unsafe {
         let _ = RemoveClipboardFormatListener(hwnd);
         let _ = DestroyWindow(hwnd);
@@ -227,6 +239,9 @@ fn run_thread(
 }
 
 unsafe fn create_window() -> windows::core::Result<HWND> {
+    // SAFETY: Initializes WinRT STA, registers a static window class with `window_proc`,
+    // creates a message-only window with valid UTF-16 literals, and subscribes to clipboard
+    // updates on the current thread.
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let instance = GetModuleHandleW(None)?;
@@ -272,9 +287,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_STOP => {
+            // SAFETY: Called on the STA thread owning the message loop to exit `GetMessageW`.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: Forwards unhandled messages to Windows with the original `window_proc` args.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -315,12 +332,16 @@ fn run_jobs(state: &mut ThreadState) {
 
 fn on_clipboard_update(state: &mut ThreadState) {
     let Some(sink) = state.sink.lock().ok().and_then(|sink| sink.clone()) else { return };
+    // SAFETY: `GetClipboardOwner` takes no pointers and returns an opaque window handle or error.
     let owner_pid = unsafe { GetClipboardOwner() }.ok().filter(|owner| !owner.is_invalid()).map(window_pid);
     if owner_pid == Some(state.own_pid) {
         return; // Pasta's own write
     }
     // Copies with no owner window (rare) are attributed to the foreground app.
-    let source_pid = owner_pid.or_else(|| Some(window_pid(unsafe { GetForegroundWindow() })));
+    let source_pid = owner_pid.or_else(|| {
+        // SAFETY: `GetForegroundWindow` takes no pointers and returns an opaque window handle.
+        Some(window_pid(unsafe { GetForegroundWindow() }))
+    });
     let source = source_pid.and_then(process_source_app);
     let options = read_options(&state.options);
     if let Some(app) = &source {
@@ -345,7 +366,9 @@ pub(crate) fn running_apps() -> Vec<SourceApp> {
     unsafe extern "system" fn collect(hwnd: HWND, pids: LPARAM) -> BOOL {
         // SAFETY: `pids` is the Vec passed to EnumWindows below, alive for the call.
         let pids = unsafe { &mut *(pids.0 as *mut Vec<u32>) };
+        // SAFETY: `hwnd` is a window handle supplied by `EnumWindows`.
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        // SAFETY: `hwnd` is a window handle supplied by `EnumWindows`.
         if visible && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
             let pid = window_pid(hwnd);
             if !pids.contains(&pid) {
@@ -355,13 +378,17 @@ pub(crate) fn running_apps() -> Vec<SourceApp> {
         BOOL(1)
     }
     let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: `EnumWindows` invokes `collect` synchronously before returning, so `&raw mut pids`
+    // stays valid and exclusively accessed for the entire call.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut pids as isize)) };
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let own = unsafe { GetCurrentProcessId() };
     pids.into_iter().filter(|pid| *pid != own).filter_map(process_source_app).collect()
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0;
+    // SAFETY: `pid` is a valid stack-allocated `u32` out-parameter.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
 }
@@ -371,6 +398,9 @@ fn process_source_app(pid: u32) -> Option<SourceApp> {
     if pid == 0 {
         return None;
     }
+    // SAFETY: `OpenProcess` returns a handle closed on every path via `CloseHandle`;
+    // `buffer` has length `len` (1024 UTF-16 units) and `QueryFullProcessImageNameW` updates
+    // `len` to the number of code units written (excluding NUL) on success.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buffer = [0u16; 1024];
@@ -391,7 +421,10 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
     open_clipboard(state.hwnd)?;
     let result = (|| {
         let formats = &state.formats;
-        let available = |format: u32| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+        let available = |format: u32| {
+            // SAFETY: `IsClipboardFormatAvailable` takes only a format id while the clipboard is open.
+            unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+        };
         if skip_sensitive && available(formats.exclude) {
             tracing::debug!("skipped a copy marked ExcludeClipboardContentFromMonitorProcessing");
             return Ok(None);
@@ -413,6 +446,7 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
         };
         let html =
             if available(formats.html) { read_bytes(formats.html).and_then(|b| cf_html::parse(&b)) } else { None };
+        // SAFETY: `w!("Rich Text Format")` is a valid null-terminated UTF-16 literal.
         let rtf_format = unsafe { RegisterClipboardFormatW(w!("Rich Text Format")) };
         let rtf = if available(rtf_format) {
             read_bytes(rtf_format)
@@ -422,6 +456,7 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
         };
         Ok((!plain.is_empty()).then_some(Flavors { plain, html, rtf }))
     })();
+    // SAFETY: Paired with `open_clipboard(state.hwnd)?` above.
     let _ = unsafe { CloseClipboard() };
     result
 }
@@ -429,6 +464,7 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
 /// The clipboard is a shared lock; another app may hold it for a moment.
 fn open_clipboard(hwnd: HWND) -> Result<(), ClipboardError> {
     for attempt in 0..10u64 {
+        // SAFETY: `hwnd` is the valid message-only window on this STA thread.
         if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
             return Ok(());
         }
@@ -439,6 +475,9 @@ fn open_clipboard(hwnd: HWND) -> Result<(), ClipboardError> {
 
 /// Copies one format's data while the clipboard is open.
 fn read_bytes(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: Called only while the current thread holds the clipboard open via `open_clipboard`.
+    // `GetClipboardData` returns a clipboard-owned `HGLOBAL` whose locked region has length
+    // `GlobalSize(global)`; we check for null before creating the slice and unlock before returning.
     unsafe {
         let handle: HANDLE = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
@@ -483,7 +522,9 @@ fn pump_for(duration: Duration) {
     let until = Instant::now() + duration;
     while Instant::now() < until {
         let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid stack-allocated `MSG`; called on the STA thread.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: `msg` was just retrieved by `PeekMessageW` on this thread.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -497,6 +538,8 @@ fn pump_for(duration: Duration) {
 fn cloud_sync() -> Option<bool> {
     let mut value: u32 = 0;
     let mut size = size_of::<u32>() as u32;
+    // SAFETY: `value` is a stack-allocated `u32` of size `size`, and `RRF_RT_REG_DWORD`
+    // ensures `RegGetValueW` writes at most 4 bytes into it.
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -537,6 +580,7 @@ fn write(
     options.SetIsRoamable(false).map_err(|err| os_error(&err))?;
     retry(|| Clipboard::SetContentWithOptions(&package, &options))?;
     retry(Clipboard::Flush)?;
+    // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is always safe to call.
     let change_count = Some(i64::from(unsafe { GetClipboardSequenceNumber() }));
 
     let history_id = if tracked {
@@ -599,6 +643,7 @@ fn find_in_history(hash: ContentHash, before: &[String]) -> Option<String> {
 }
 
 fn expire(receipt: &WriteReceipt) -> Result<(), ClipboardError> {
+    // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is always safe to call.
     if receipt.change_count == Some(i64::from(unsafe { GetClipboardSequenceNumber() })) {
         retry(Clipboard::Clear)?;
     }

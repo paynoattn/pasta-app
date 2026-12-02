@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["paynoattn"]
+license = "MIT"
 repository = "https://github.com/paynoattn/pasta-app"
 publish = false
 
@@ -53,6 +54,7 @@ all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 todo = "warn"
 print_stdout = "warn"
+undocumented_unsafe_blocks = "warn"
 
 # Profiles only take effect at the workspace root.
 # https://tauri.app/concept/size/#cargo-configuration

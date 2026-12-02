@@ -11,7 +11,7 @@ pkgrel=1
 pkgdesc="Clipboard sync across your devices over Tailscale"
 arch=('x86_64' 'aarch64')
 url="https://github.com/paynoattn/pasta-app"
-license=('unknown')
+license=('MIT')
 depends=('webkit2gtk-4.1' 'gtk3' 'glib2' 'hicolor-icon-theme' 'tailscale')
 optdepends=('kwallet: keeps Pasta'"'"'s keys (any Secret Service provider works)'
   'plasma-workspace: Klipper, where items from your other devices show up'
@@ -50,4 +50,5 @@ package() {
   install -Dm644 "$icons/128x128.png" "$hicolor/128x128/apps/pasta-app.png"
   install -Dm644 "$icons/128x128@2x.png" "$hicolor/256x256/apps/pasta-app.png"
   install -Dm644 "$icons/icon.png" "$hicolor/512x512/apps/pasta-app.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

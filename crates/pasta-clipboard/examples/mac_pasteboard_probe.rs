@@ -59,7 +59,9 @@ mod probe {
         let text = NSString::from_str("pasta-spike-marker");
         let marker_type = NSString::from_str(MARKER_TYPE);
         pasteboard.clearContents();
-        let wrote_text = pasteboard.setString_forType(&text, unsafe { NSPasteboardTypeString });
+        // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
+        let string_type = unsafe { NSPasteboardTypeString };
+        let wrote_text = pasteboard.setString_forType(&text, string_type);
         let wrote_marker = pasteboard.setString_forType(&NSString::from_str("1"), &marker_type);
         println!("wrote marker item: text={wrote_text} marker={wrote_marker} changeCount={}", pasteboard.changeCount());
     }
@@ -87,8 +89,9 @@ mod probe {
         let types: Vec<String> =
             pasteboard.types().map(|types| types.iter().map(|t| t.to_string()).collect()).unwrap_or_default();
         let has = |name: &str| types.iter().any(|t| t == name);
-        let text_len =
-            pasteboard.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string().chars().count());
+        // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
+        let string_type = unsafe { NSPasteboardTypeString };
+        let text_len = pasteboard.stringForType(string_type).map(|s| s.to_string().chars().count());
         let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication().map(|app| {
             let name = app.localizedName().map(|n| n.to_string()).unwrap_or_default();
             let bundle = app.bundleIdentifier().map(|b| b.to_string()).unwrap_or_default();

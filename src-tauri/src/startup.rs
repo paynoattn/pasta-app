@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
+#[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt as _;
 
 use crate::views::StartupView;
@@ -55,8 +56,74 @@ pub fn updater_config() -> Option<serde_json::Value> {
     }))
 }
 
+/// Windows: registry paths for the per-user "Open at login" entry (#47, #57).
+#[cfg(windows)]
+const WIN_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const WIN_STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// `ERROR_FILE_NOT_FOUND` (`HRESULT_FROM_WIN32(2)`).
+#[cfg(windows)]
+const WIN_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+
+/// Windows: builds the per-user `HKCU\...\Run` manager so elevated sessions never write
+/// to `HKLM`, keeping Settings in sync with the per-user NSIS uninstaller (#47, #57).
+#[cfg(windows)]
+fn windows_auto_launch(app_name: &str) -> Result<auto_launch::AutoLaunch, String> {
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    auto_launch::AutoLaunchBuilder::new()
+        .set_app_name(app_name)
+        .set_app_path(&exe.display().to_string())
+        // The default tries HKLM first, so an elevated launch would add a
+        // machine-wide entry and leave the per-user one out of sync with uninstall.
+        .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+/// Windows: checks ONLY `HKCU` (unlike `auto_launch::is_enabled`, which checks `HKLM` too).
+#[cfg(windows)]
+fn windows_hkcu_is_enabled(app_name: &str) -> Result<bool, String> {
+    use windows_registry::CURRENT_USER;
+
+    let registered = match CURRENT_USER.open(WIN_RUN_KEY).and_then(|key| key.get_string(app_name)) {
+        Ok(_) => true,
+        Err(err) if err.code().0 == WIN_FILE_NOT_FOUND => false,
+        Err(err) => return Err(err.to_string()),
+    };
+    if !registered {
+        return Ok(false);
+    }
+    // Mirrors auto-launch / Task Manager: if StartupApproved has an entry whose last 8 bytes
+    // are non-zero, the user disabled the startup entry in Task Manager.
+    let approved = match CURRENT_USER.open(WIN_STARTUP_APPROVED_KEY).and_then(|key| key.get_value(app_name)) {
+        Ok(value) => value.len() < 8 || value.iter().rev().take(8).all(|&b| b == 0),
+        Err(err) if err.code().0 == WIN_FILE_NOT_FOUND => true,
+        Err(err) => return Err(err.to_string()),
+    };
+    Ok(approved)
+}
+
+/// Windows: removes ONLY `HKCU\...\Run\<app_name>` (never touches `HKLM`).
+#[cfg(windows)]
+fn windows_hkcu_disable(app_name: &str) -> Result<(), String> {
+    use windows_registry::CURRENT_USER;
+
+    match CURRENT_USER.options().write().open(WIN_RUN_KEY).and_then(|key| key.remove_value(app_name)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code().0 == WIN_FILE_NOT_FOUND => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 pub fn open_at_login(app: &AppHandle) -> bool {
-    app.autolaunch().is_enabled().unwrap_or(false)
+    #[cfg(windows)]
+    {
+        windows_hkcu_is_enabled(&app.package_info().name).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        app.autolaunch().is_enabled().unwrap_or(false)
+    }
 }
 
 /// Whether this build may own the Open at login entry. A debug build runs from
@@ -96,19 +163,11 @@ pub fn repoint_login_entry(app_name: &str) {
         return;
     }
     let repair = || -> Result<bool, String> {
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let manager = auto_launch::AutoLaunchBuilder::new()
-            .set_app_name(app_name)
-            .set_app_path(&exe.display().to_string())
-            // The default tries HKLM first, so an elevated launch would add a
-            // machine-wide entry and leave the stale per-user one in place.
-            .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
-            .build()
-            .map_err(|err| err.to_string())?;
-        let enabled = manager.is_enabled().map_err(|err| err.to_string())?;
+        let enabled = windows_hkcu_is_enabled(app_name)?;
         if !should_repoint(OWNS_LOGIN_ENTRY, enabled) {
             return Ok(false);
         }
+        let manager = windows_auto_launch(app_name)?;
         manager.enable().map_err(|err| err.to_string())?;
         Ok(true)
     };
@@ -132,9 +191,24 @@ pub fn log_login_repair() {
 
 pub fn set_open_at_login(app: &AppHandle, on: bool) -> Result<(), String> {
     check_can_change(OWNS_LOGIN_ENTRY, on)?;
-    let manager = app.autolaunch();
-    let result = if on { manager.enable() } else { manager.disable() };
-    result.map_err(|err| format!("couldn't change Open at login: {err}"))?;
+    #[cfg(windows)]
+    let result = {
+        let app_name = &app.package_info().name;
+        if on {
+            windows_auto_launch(app_name)
+                .and_then(|manager| manager.enable().map_err(|err| err.to_string()))
+                .map_err(|err| format!("couldn't change Open at login: {err}"))
+        } else {
+            windows_hkcu_disable(app_name).map_err(|err| format!("couldn't change Open at login: {err}"))
+        }
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let manager = app.autolaunch();
+        if on { manager.enable() } else { manager.disable() }
+            .map_err(|err| format!("couldn't change Open at login: {err}"))
+    };
+    result?;
     tracing::info!(on, "changed Open at login");
     Ok(())
 }

@@ -27,6 +27,8 @@ pub struct FrontApp {
 const KEY_V: u16 = 9;
 
 #[link(name = "ApplicationServices", kind = "framework")]
+// SAFETY: Matches Apple's `ApplicationServices/HIServices/AXUIElement.h` declaration
+// (`Boolean AXIsProcessTrustedWithOptions(CFDictionaryRef options)`).
 unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
 }
@@ -36,6 +38,7 @@ unsafe extern "C" {
 pub fn accessibility_trusted(prompt: bool) -> bool {
     autoreleasepool(|_| {
         if !prompt {
+            // SAFETY: `AXIsProcessTrustedWithOptions` accepts a null `CFDictionaryRef`.
             return unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) };
         }
         // `kAXTrustedCheckOptionPrompt`'s value; NSDictionary is toll-free bridged to CFDictionary.
@@ -43,6 +46,8 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
         let value = NSNumber::new_bool(true);
         let options: Retained<NSDictionary<NSString, AnyObject>> =
             NSDictionary::from_retained_objects(&[&*key], &[Retained::into_super(Retained::into_super(value)).into()]);
+        // SAFETY: `options` is a valid, retained `NSDictionary` toll-free bridged to
+        // `CFDictionaryRef` and remains alive for the duration of the call.
         unsafe { AXIsProcessTrustedWithOptions(Retained::as_ptr(&options).cast()) }
     })
 }
@@ -115,8 +120,10 @@ pub fn app_icon_png(bundle_id: &str, size: f64) -> Option<Vec<u8>> {
         let path = url.path()?;
         let image = workspace.iconForFile(&path);
         let mut rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: size, height: size } };
+        // SAFETY: `rect` is a valid stack-allocated `CGRect`; `context` and `hints` are optional null pointers.
         let cg_image = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
         let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg_image);
+        // SAFETY: `NSDictionary::new()` is a valid empty properties dictionary for PNG encoding.
         let png =
             unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
         Some(png.to_vec())

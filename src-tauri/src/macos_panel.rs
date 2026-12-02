@@ -96,6 +96,7 @@ pub fn make_panel(window: &WebviewWindow) {
         // SAFETY: same instance size (checked above), and NSPanel adds no instance
         // variables to NSWindow, which the window's current class derives from.
         unsafe { AnyObject::set_class(object, class) };
+        // SAFETY: the window's class was just swapped to a subclass of NSPanel above.
         let panel: &NSPanel = unsafe { &*(raw as *const NSPanel) };
         panel.setStyleMask(panel.styleMask() | NSWindowStyleMask::NonactivatingPanel);
         panel.setFloatingPanel(true);

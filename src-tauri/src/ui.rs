@@ -97,12 +97,23 @@ pub fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Shows and restores a window, without a taskbar button on Windows, where Pasta
+/// lives in the tray only. Windows adds the button each time a window is shown, so
+/// leaving it out once, when the window is created, isn't enough.
+fn show(window: &WebviewWindow) {
+    let _ = window.show();
+    let _ = window.unminimize();
+    #[cfg(windows)]
+    if let Err(err) = window.set_skip_taskbar(true) {
+        tracing::warn!(error = %err, "couldn't keep the window off the taskbar");
+    }
+}
+
 /// Shows Settings, optionally at one section.
 pub fn open_settings(app: &AppHandle, section: Option<&str>) {
     hide_tray(app);
     if let Some(window) = app.get_webview_window(MAIN) {
-        let _ = window.show();
-        let _ = window.unminimize();
+        show(&window);
         let _ = window.set_focus();
         if let Some(section) = section {
             let _ = window.emit(NAVIGATE, section);
@@ -129,7 +140,7 @@ pub fn open_setup(app: &AppHandle) {
             }
         }
     };
-    let _ = window.show();
+    show(&window);
     let _ = window.set_focus();
 }
 
@@ -164,7 +175,7 @@ pub fn toggle_tray(app: &AppHandle, anchor: Option<(f64, f64, f64, f64)>) {
     if let Some(anchor) = anchor {
         place_tray(app, &window, anchor);
     }
-    let _ = window.show();
+    show(&window);
     let _ = window.set_focus();
     let _ = window.emit(TRAY_OPENED, ());
 }

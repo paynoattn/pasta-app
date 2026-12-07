@@ -50,6 +50,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Resolve version and bump if needed
         id: meta
         env:
@@ -595,6 +596,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+          package-manager-cache: false
       - uses: actions/download-artifact@v4
         with:
           path: downloaded-artifacts

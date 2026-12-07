@@ -1,6 +1,15 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
-import { formatReleaseNotes, parseCommitSubject } from "./release-notes.mjs";
+import { describe, expect, it, vi } from "vitest";
+import {
+  buildChangelogPrompt,
+  cleanAiMarkdown,
+  DEFAULT_MODELS,
+  formatReleaseNotes,
+  generateAiReleaseNotes,
+  parseCommitSubject,
+  resolveAiConfig,
+  truncateText,
+} from "./release-notes.mjs";
 
 describe("parseCommitSubject", () => {
   it("parses a plain type", () => {
@@ -180,5 +189,186 @@ describe("formatReleaseNotes", () => {
     const notes = formatReleaseNotes({ subjects: ["fix: x"] });
     expect(notes.endsWith("\n")).toBe(true);
     expect(notes.endsWith("\n\n")).toBe(false);
+  });
+
+  it("skips automatic release version bump commits", () => {
+    const notes = formatReleaseNotes({
+      subjects: ["chore(release): bump version to 0.1.2", "fix: keep tray visible"],
+    });
+    expect(notes).not.toContain("bump version");
+    expect(notes).toContain("- keep tray visible");
+  });
+});
+
+describe("resolveAiConfig", () => {
+  it("returns null provider when no keys are configured", () => {
+    expect(resolveAiConfig({})).toEqual({
+      provider: null,
+      apiKey: null,
+      model: null,
+      warning: null,
+    });
+  });
+
+  it("auto-detects openai first when OPENAI_API_KEY is set", () => {
+    expect(resolveAiConfig({ OPENAI_API_KEY: "sk-test", ANTHROPIC_API_KEY: "sk-ant" })).toEqual({
+      provider: "openai",
+      apiKey: "sk-test",
+      model: DEFAULT_MODELS.openai,
+      warning: null,
+    });
+  });
+
+  it("auto-detects anthropic when only ANTHROPIC_API_KEY is set", () => {
+    expect(resolveAiConfig({ ANTHROPIC_API_KEY: "sk-ant" })).toEqual({
+      provider: "anthropic",
+      apiKey: "sk-ant",
+      model: DEFAULT_MODELS.anthropic,
+      warning: null,
+    });
+  });
+
+  it("respects explicit CHANGELOG_PROVIDER and CHANGELOG_MODEL overrides", () => {
+    expect(
+      resolveAiConfig({
+        CHANGELOG_PROVIDER: "anthropic",
+        CHANGELOG_MODEL: "claude-sonnet-5-5",
+        OPENAI_API_KEY: "sk-openai",
+        ANTHROPIC_API_KEY: "sk-ant",
+      }),
+    ).toEqual({
+      provider: "anthropic",
+      apiKey: "sk-ant",
+      model: "claude-sonnet-5-5",
+      warning: null,
+    });
+  });
+
+  it("disables HTTP AI when CHANGELOG_PROVIDER is none or claude-code", () => {
+    expect(
+      resolveAiConfig({ CHANGELOG_PROVIDER: "none", OPENAI_API_KEY: "sk-openai" }),
+    ).toMatchObject({ provider: null, warning: null });
+    expect(
+      resolveAiConfig({ CHANGELOG_PROVIDER: "claude-code", OPENAI_API_KEY: "sk-openai" }),
+    ).toMatchObject({ provider: null, warning: null });
+  });
+
+  it("warns when explicit provider is missing its API key", () => {
+    const res = resolveAiConfig({ CHANGELOG_PROVIDER: "openai" });
+    expect(res.provider).toBeNull();
+    expect(res.warning).toContain("OPENAI_API_KEY");
+  });
+});
+
+describe("truncateText and cleanAiMarkdown", () => {
+  it("truncates long strings with a marker", () => {
+    expect(truncateText("abcdef", 4)).toBe("abcd\n\n[truncated after 4 characters]");
+    expect(truncateText("abc", 4)).toBe("abc");
+  });
+
+  it("unwraps markdown fences and appends the canonical compare link", () => {
+    const raw =
+      "```markdown\n### Features\n\n- Better sync\n\n**Full Changelog**: https://wrong\n```";
+    expect(
+      cleanAiMarkdown(raw, { tag: "v0.1.1", previousTag: "v0.1.0", repo: "example/pasta" }),
+    ).toBe(
+      "### Features\n\n- Better sync\n\n**Full Changelog**: https://github.com/example/pasta/compare/v0.1.0...v0.1.1\n",
+    );
+  });
+
+  it("builds a prompt containing diff and commit history", () => {
+    const prompt = buildChangelogPrompt({
+      tag: "v0.1.1",
+      previousTag: "v0.1.0",
+      subjects: ["fix: tray click"],
+      commitDetails: "abc123 fix: tray click",
+      diffStat: "1 file changed",
+      diff: "+fn fixed() {}",
+    });
+    expect(prompt.system).toContain("Pasta");
+    expect(prompt.user).toContain("v0.1.1");
+    expect(prompt.user).toContain("+fn fixed() {}");
+  });
+});
+
+describe("generateAiReleaseNotes", () => {
+  const prompt = { system: "sys", user: "usr" };
+
+  it("calls OpenAI chat completions and formats output", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: "### Fixes\n\n- Fixed macOS tray" } }],
+      }),
+    });
+
+    const notes = await generateAiReleaseNotes({
+      config: { provider: "openai", apiKey: "sk-test", model: "gpt-6-luna" },
+      prompt,
+      tag: "v0.1.1",
+      previousTag: "v0.1.0",
+      repo: "example/pasta",
+      fetchImpl: fetchMock,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://api.openai.com/v1/chat/completions");
+    expect(init.headers.Authorization).toBe("Bearer sk-test");
+    expect(JSON.parse(init.body)).toMatchObject({
+      model: "gpt-6-luna",
+      max_completion_tokens: 16384,
+    });
+    expect(notes).toContain("### Fixes\n\n- Fixed macOS tray");
+    expect(notes).toContain(
+      "**Full Changelog**: https://github.com/example/pasta/compare/v0.1.0...v0.1.1",
+    );
+  });
+
+  it("calls Anthropic messages API and formats output", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        content: [{ type: "text", text: "### Features\n\n- Added auto-release" }],
+      }),
+    });
+
+    const notes = await generateAiReleaseNotes({
+      config: { provider: "anthropic", apiKey: "sk-ant", model: "claude-haiku-5-5" },
+      prompt,
+      tag: "v0.1.0",
+      previousTag: null,
+      repo: "example/pasta",
+      fetchImpl: fetchMock,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    expect(init.headers["x-api-key"]).toBe("sk-ant");
+    expect(init.headers["anthropic-version"]).toBe("2026-10-21");
+    expect(JSON.parse(init.body)).toMatchObject({
+      model: "claude-haiku-5-5",
+      max_tokens: 4096,
+      system: "sys",
+    });
+    expect(notes).toBe("### Features\n\n- Added auto-release\n");
+  });
+
+  it("throws a clear error on non-2xx responses", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      statusText: "Unauthorized",
+      text: async () => "invalid key",
+    });
+
+    await expect(
+      generateAiReleaseNotes({
+        config: { provider: "openai", apiKey: "bad", model: "gpt-6-luna" },
+        prompt,
+        fetchImpl: fetchMock,
+      }),
+    ).rejects.toThrow(/OpenAI API error \(401\): invalid key/);
   });
 });

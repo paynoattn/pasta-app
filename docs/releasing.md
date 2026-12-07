@@ -59,49 +59,73 @@ When unset, Windows ships an unsigned per-user NSIS installer. To enable signing
 | `AZURE_TRUSTED_SIGNING_ACCOUNT`      | Variable (or Secret) | Artifact Signing account name                                |
 | `AZURE_TRUSTED_SIGNING_CERT_PROFILE` | Variable (or Secret) | Certificate profile name                                     |
 
+### 4. AI changelog generation (optional)
+
+When a credential below is configured, `.github/workflows/release.yml` inspects the git diff and
+commit history since the previous `v*` tag to write user-facing release notes. If no credential is
+set or the AI step fails, it falls back automatically to conventional-commit grouping so releases
+never fail.
+
+| Name                      | Kind                | Purpose                                                                                                              |
+| ------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Secret (optional)   | Claude Pro/Max OAuth token from `claude setup-token` (runs `anthropics/claude-code-action@v1`)                       |
+| `OPENAI_API_KEY`          | Secret (optional)   | OpenAI API key for `scripts/release-notes.mjs`                                                                       |
+| `ANTHROPIC_API_KEY`       | Secret (optional)   | Anthropic API key for `scripts/release-notes.mjs`                                                                    |
+| `CHANGELOG_PROVIDER`      | Variable (optional) | `claude-code`, `openai`, `anthropic`, or `none` (auto-detects `claude-code` → `openai` → `anthropic`)                |
+| `CHANGELOG_MODEL`         | Variable (optional) | Model ID override (defaults: `haiku` for Claude Code, `claude-haiku-5-5` for Anthropic API, `gpt-6-luna` for OpenAI) |
+
+To connect your Claude Code subscription:
+
+```sh
+claude setup-token
+gh secret set CLAUDE_CODE_OAUTH_TOKEN
+```
+
 ## Cutting a release
 
-1. **Bump the version** identically in all five places:
-   - `Cargo.toml` (`[workspace.package] version`)
-   - `package.json` (`version`)
-   - `src-tauri/tauri.conf.json` (`version`)
-   - `packaging/arch/PKGBUILD` (`pkgver`)
-   - `packaging/aur/pasta-bin/PKGBUILD` (`pkgver`)
-2. **Verify locally:**
-   ```sh
-   pnpm check
-   ```
-   `pnpm check` runs `scripts/check-versions.mjs` along with all frontend and Rust checks.
-3. **Merge the version-bump PR to `main`**, then create and push a `vX.Y.Z` tag:
-   ```sh
-   git tag -a vX.Y.Z -m "Release vX.Y.Z"
-   git push origin vX.Y.Z
-   ```
-4. **Watch `.github/workflows/release.yml`:**
-   - `prepare` verifies the tag matches all five version files and generates `release-notes.md`.
-   - `build` compiles macOS universal (`.app`, `.dmg`), Windows x64 (`-setup.exe`), and Linux x64
-     (`.deb`, `.AppImage`), signs and notarizes where configured, and uploads workflow artifacts.
-   - `publish` assembles `SHA256SUMS.txt`, builds and validates `latest.json` (verifying each
-     signature carries `version:X.Y.Z` for `requireSignedVersion`), and creates a **draft** GitHub
-     Release.
-5. **Inspect the draft release before publishing:**
-   - Check the generated changelog and edit if needed.
-   - Confirm all expected platform installers, `.sig` files, `latest.json`, and `SHA256SUMS.txt`
-     are attached.
-   - Smoke-test installers on real machines (especially the first signed macOS universal build and
-     the first `0.1.0` → `0.1.1` auto-update to confirm `requireSignedVersion` end-to-end).
-6. **Publish the GitHub Release.** GitHub begins serving `latest.json` at
-   `https://github.com/paynoattn/pasta-app/releases/latest/download/latest.json` once published.
-7. **Update AUR `pasta-bin`** (on an Arch / CachyOS machine):
-   ```sh
-   cd packaging/aur/pasta-bin
-   updpkgsums
-   makepkg --printsrcinfo > .SRCINFO
-   ```
-   `updpkgsums` updates both the tagged `LICENSE` checksum and the `.deb` checksum; verify the
-   `.deb` hash matches `SHA256SUMS.txt` on the GitHub Release, then push to the AUR repo.
+### Automatic release on merge to `main` (default)
 
-## Dry-run builds without tagging
+Every push or merged PR to `main` triggers `.github/workflows/release.yml`:
 
-Trigger **Actions › Release › Run workflow** (`workflow_dispatch`). It runs `prepare` and all three
-`build` jobs and uploads downloadable workflow artifacts without creating a GitHub Release.
+1. **`prepare`** checks the five version files (`Cargo.toml`, `package.json`,
+   `src-tauri/tauri.conf.json`, `packaging/arch/PKGBUILD`, `packaging/aur/pasta-bin/PKGBUILD`):
+   - If the repo version is ahead of the latest `v*` tag (e.g., a PR bumped `0.1.0` → `0.2.0`), it
+     releases that version as-is.
+   - If the repo version matches (or is behind) the latest `v*` tag, `scripts/bump-version.mjs`
+     increments the patch digit (`x.y.z` → `x.y.(z+1)`), updates all five version files plus
+     `Cargo.lock`, and pushes a `chore(release): bump version to X.Y.Z` commit to `main`.
+   - `scripts/release-notes.mjs` inspects the code changes since the previous release tag (via the
+     configured AI provider, or conventional commits as fallback) and writes `release-notes.md`.
+2. **`build`** checks out the exact release commit SHA, compiles macOS universal (`.app`, `.dmg`),
+   Windows x64 (`-setup.exe`), and Linux x64 (`.deb`, `.AppImage`), signs and notarizes where
+   configured, and uploads workflow artifacts.
+3. **`publish`** assembles `SHA256SUMS.txt` and `latest.json` (when updater `.sig` files exist),
+   tags the release commit as `vX.Y.Z`, and publishes the **live** GitHub Release with all
+   installers and release notes.
+
+### Manual major/minor version bump
+
+To cut a specific version such as `0.2.0` or `1.0.0`, bump all five version files + `Cargo.lock`
+in your PR (you can run `node scripts/bump-version.mjs --set 0.2.0`), verify locally with
+`pnpm check`, and merge to `main`.
+
+### Updating AUR `pasta-bin`
+
+After the GitHub Release is live (on an Arch / CachyOS machine):
+
+```sh
+cd packaging/aur/pasta-bin
+updpkgsums
+makepkg --printsrcinfo > .SRCINFO
+```
+
+`updpkgsums` updates both the tagged `LICENSE` checksum and the `.deb` checksum; verify the `.deb`
+hash matches `SHA256SUMS.txt` on the GitHub Release, then push to the AUR repo.
+
+## Manual & dry-run builds
+
+Trigger **Actions › Release › Run workflow** (`workflow_dispatch`):
+
+- Leave **`publish`** unchecked for a dry-run build (uploads Actions artifacts without bumping or
+  creating a GitHub Release).
+- Check **`publish`** on `main` to run the full release and publish to GitHub Releases on demand.

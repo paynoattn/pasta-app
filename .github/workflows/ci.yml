@@ -78,6 +78,7 @@ jobs:
   bundle:
     name: Unsigned build (${{ matrix.os }})
     needs: [frontend, rust]
+    if: github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:

@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -10,6 +12,15 @@ on:
         description: Optional vX.Y.Z tag for a dry-run build (does not publish a GitHub Release)
         required: false
         type: string
+      publish:
+        description: Publish a GitHub Release from main (default false for dry-run)
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,7 +32,13 @@ jobs:
   prepare:
     name: Prepare release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      release_sha: ${{ steps.meta.outputs.release_sha }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
@@ -33,36 +50,161 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      - name: Verify versions and generate release notes
+      - name: Resolve version and bump if needed
         id: meta
         env:
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          HAS_CLAUDE_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          CHANGELOG_PROVIDER: ${{ vars.CHANGELOG_PROVIDER }}
+          CHANGELOG_MODEL: ${{ vars.CHANGELOG_MODEL }}
         run: |
           set -euo pipefail
+
+          HEAD_SUBJECT="$(git show -s --format=%s HEAD)"
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ] && [[ "$HEAD_SUBJECT" =~ ^chore\(release\):[[:space:]]*bump[[:space:]]+version[[:space:]]+to[[:space:]]+ ]]; then
+            echo "::notice::Skipping release for automatic version-bump commit ($HEAD_SUBJECT)."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "$EVENT_NAME" = "push" ]; then
+            SHOULD_PUBLISH="true"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
+            SHOULD_PUBLISH="true"
+          fi
+
+          BUMPED="false"
+          PREVIOUS_TAG=""
+
           if [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
             VERSION="$(node scripts/check-versions.mjs --tag "$TAG")"
+            PREVIOUS_TAG="$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          elif [ "$SHOULD_PUBLISH" = "true" ]; then
+            if [ "$REF_NAME" != "main" ]; then
+              echo "::error::Publishing a release without a tag is only supported from main (got '$REF_NAME')."
+              exit 1
+            fi
+            META_JSON="$(node scripts/bump-version.mjs --resolve --apply --json)"
+            VERSION="$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$META_JSON")"
+            TAG="$(node -e 'console.log(JSON.parse(process.argv[1]).tag)' "$META_JSON")"
+            BUMPED="$(node -e 'console.log(String(JSON.parse(process.argv[1]).bumped))' "$META_JSON")"
+            PREVIOUS_TAG="$(node -e 'console.log(JSON.parse(process.argv[1]).previousTag ?? "")' "$META_JSON")"
+
+            if [ "$BUMPED" = "true" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add Cargo.toml Cargo.lock package.json src-tauri/tauri.conf.json packaging/arch/PKGBUILD packaging/aur/pasta-bin/PKGBUILD
+              git commit -m "chore(release): bump version to ${VERSION}"
+              git push origin HEAD:main
+            fi
           elif [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
             VERSION="$(node scripts/check-versions.mjs --tag "$TAG")"
+            PREVIOUS_TAG="$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
           else
             VERSION="$(node scripts/check-versions.mjs)"
             TAG="v${VERSION}"
+            PREVIOUS_TAG="$(git tag --merged HEAD --list 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
           fi
+
+          RELEASE_SHA="$(git rev-parse HEAD)"
+          NOTES_TO="$RELEASE_SHA"
+          if [ "$BUMPED" = "true" ]; then
+            NOTES_TO="$(git rev-parse HEAD~1)"
+          fi
+
           IS_PRERELEASE="false"
           if [[ "$VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
-          PUB_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ HEAD)"
-          node scripts/release-notes.mjs --tag "$TAG" --repo "$REPO" --out release-notes.md
+          PUB_DATE="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$RELEASE_SHA")"
+
+          PROVIDER_LOWER="$(printf '%s' "$CHANGELOG_PROVIDER" | tr '[:upper:]' '[:lower:]')"
+          USE_CLAUDE_CODE="false"
+          if [ "$PROVIDER_LOWER" = "claude-code" ] || [ "$PROVIDER_LOWER" = "claude" ]; then
+            if [ "$HAS_CLAUDE_OAUTH" = "true" ]; then
+              USE_CLAUDE_CODE="true"
+            else
+              echo "::warning::CHANGELOG_PROVIDER is '$CHANGELOG_PROVIDER' but CLAUDE_CODE_OAUTH_TOKEN is not set."
+            fi
+          elif [ -z "$PROVIDER_LOWER" ] && [ "$HAS_CLAUDE_OAUTH" = "true" ]; then
+            USE_CLAUDE_CODE="true"
+          fi
+          CLAUDE_MODEL="${CHANGELOG_MODEL:-haiku}"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "notes_to=$NOTES_TO" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=$PREVIOUS_TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "pub_date=$PUB_DATE" >> "$GITHUB_OUTPUT"
+          echo "use_claude_code=$USE_CLAUDE_CODE" >> "$GITHUB_OUTPUT"
+          echo "claude_model=$CLAUDE_MODEL" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes with Claude Code
+        if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.use_claude_code == 'true'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: >-
+            --max-turns 8
+            --model "${{ steps.meta.outputs.claude_model }}"
+            --allowedTools "Bash(git log:*),Bash(git diff:*),Bash(git show:*),Read,Write"
+          prompt: |
+            Write GitHub Release notes for Pasta ${{ steps.meta.outputs.tag }} to the file `release-notes.md` in the repository root.
+
+            Git range to inspect:
+            - Previous release tag: ${{ steps.meta.outputs.previous_tag || '(none — initial public release)' }}
+            - Target commit: ${{ steps.meta.outputs.notes_to }}
+            - If there is a previous release tag, run `git log --no-merges --stat <previous_tag>..<target>` and `git diff <previous_tag>..<target> -- . ':!Cargo.lock' ':!pnpm-lock.yaml' ':!*.png' ':!*.icns' ':!*.ico' ':!*.svg'` to inspect the actual code changes.
+            - If there is no previous release tag, inspect `README.md`, `git log --no-merges --oneline`, and key files to summarize this initial public release.
+
+            Formatting rules for `release-notes.md`:
+            - Do NOT include a top-level `#` title (GitHub displays the release title separately).
+            - Group changes under clean `###` Markdown headings as applicable: `### Highlights`, `### Features`, `### Fixes`, `### Security`, `### Packaging & Maintenance`. Omit empty sections.
+            - Write concise, user-focused bullets based on the actual code changes, preserving PR/issue numbers like `(#56)` when present.
+            - Ignore automatic version-bump commits (`chore(release): bump version to ...`).
+            - Do NOT invent changes not present in git history or diffs.
+            - Do NOT include a `Full Changelog` footer link (it will be appended automatically).
+            - Only write `release-notes.md` and do not modify any tracked repository files.
+
+      - name: Finalize release notes (or generate fallback)
+        if: steps.meta.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.meta.outputs.previous_tag }}
+          NOTES_TO: ${{ steps.meta.outputs.notes_to }}
+          REPO: ${{ github.repository }}
+          USE_CLAUDE_CODE: ${{ steps.meta.outputs.use_claude_code }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CHANGELOG_PROVIDER: ${{ vars.CHANGELOG_PROVIDER }}
+          CHANGELOG_MODEL: ${{ vars.CHANGELOG_MODEL }}
+        run: |
+          set -euo pipefail
+          NOTES_ARGS=(--tag "$TAG" --to "$NOTES_TO" --repo "$REPO" --out release-notes.md)
+          if [ -n "$PREVIOUS_TAG" ]; then
+            NOTES_ARGS+=(--from "$PREVIOUS_TAG")
+          fi
+          if [ "$USE_CLAUDE_CODE" = "true" ]; then
+            NOTES_ARGS+=(--finalize-file release-notes.md)
+          fi
+          node scripts/release-notes.mjs "${NOTES_ARGS[@]}"
+
       - uses: actions/upload-artifact@v4
+        if: steps.meta.outputs.should_release == 'true'
         with:
           name: release-notes
           path: release-notes.md
@@ -72,6 +214,7 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     needs: [prepare]
+    if: needs.prepare.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +237,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -111,6 +256,12 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+
+      - name: Verify release version
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: node scripts/check-versions.mjs --tag "$TAG"
 
       - run: pnpm install --frozen-lockfile
 
@@ -430,14 +581,17 @@ jobs:
           retention-days: 14
 
   publish:
-    name: Create draft GitHub Release
+    name: Publish GitHub Release
     needs: [prepare, build]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -485,13 +639,22 @@ jobs:
           mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
           ls -la release-assets
 
-      - name: Create or update draft GitHub Release
+      - name: Create git tag and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+
+          if ! git rev-parse "refs/tags/$TAG" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$RELEASE_SHA" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
           NOTES="downloaded-artifacts/release-notes/release-notes.md"
           if IS_DRAFT="$(gh release view "$TAG" --json isDraft -q '.isDraft' 2>/dev/null)"; then
             if [ "$IS_DRAFT" != "true" ]; then
@@ -504,15 +667,15 @@ jobs:
                 gh release delete-asset "$TAG" "$existing" --yes
               fi
             done <<< "$EXISTING_ASSETS"
-            gh release edit "$TAG" --title "Pasta $TAG" --notes-file "$NOTES"
             gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --draft=false --title "Pasta $TAG" --notes-file "$NOTES"
           else
             EXTRA_ARGS=()
             if [ "$IS_PRERELEASE" = "true" ]; then
               EXTRA_ARGS+=(--prerelease)
             fi
             gh release create "$TAG" release-assets/* \
-              --draft \
+              --target "$RELEASE_SHA" \
               --title "Pasta $TAG" \
               --notes-file "$NOTES" \
               "${EXTRA_ARGS[@]}"

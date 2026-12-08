@@ -34,7 +34,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
     outputs:
       should_release: ${{ steps.meta.outputs.should_release }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
@@ -138,7 +137,7 @@ jobs:
           elif [ -z "$PROVIDER_LOWER" ] && [ "$HAS_CLAUDE_OAUTH" = "true" ]; then
             USE_CLAUDE_CODE="true"
           fi
-          CLAUDE_MODEL="${CHANGELOG_MODEL:-haiku}"
+          CLAUDE_MODEL="${CHANGELOG_MODEL:-sonnet}"
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
@@ -155,31 +154,45 @@ jobs:
       - name: Generate release notes with Claude Code
         if: steps.meta.outputs.should_release == 'true' && steps.meta.outputs.use_claude_code == 'true'
         continue-on-error: true
-        uses: anthropics/claude-code-action@v1
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          claude_args: >-
-            --max-turns 8
-            --model "${{ steps.meta.outputs.claude_model }}"
-            --allowedTools "Bash(git log:*),Bash(git diff:*),Bash(git show:*),Read,Write"
-          prompt: |
-            Write GitHub Release notes for Pasta ${{ steps.meta.outputs.tag }} to the file `release-notes.md` in the repository root.
+        timeout-minutes: 5
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_MODEL: ${{ steps.meta.outputs.claude_model }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.meta.outputs.previous_tag }}
+          NOTES_TO: ${{ steps.meta.outputs.notes_to }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://claude.ai/install.sh | bash
+          export PATH="$HOME/.local/bin:$PATH"
 
-            Git range to inspect:
-            - Previous release tag: ${{ steps.meta.outputs.previous_tag || '(none — initial public release)' }}
-            - Target commit: ${{ steps.meta.outputs.notes_to }}
-            - If there is a previous release tag, run `git log --no-merges --stat <previous_tag>..<target>` and `git diff <previous_tag>..<target> -- . ':!Cargo.lock' ':!pnpm-lock.yaml' ':!*.png' ':!*.icns' ':!*.ico' ':!*.svg'` to inspect the actual code changes.
-            - If there is no previous release tag, inspect `README.md`, `git log --no-merges --oneline`, and key files to summarize this initial public release.
+          PROMPT="$(cat <<EOF
+          Write GitHub Release notes for Pasta ${TAG}. Output ONLY the Markdown release notes to stdout (no preamble, no explanation, no surrounding code fences).
 
-            Formatting rules for `release-notes.md`:
-            - Do NOT include a top-level `#` title (GitHub displays the release title separately).
-            - Group changes under clean `###` Markdown headings as applicable: `### Highlights`, `### Features`, `### Fixes`, `### Security`, `### Packaging & Maintenance`. Omit empty sections.
-            - Write concise, user-focused bullets based on the actual code changes, preserving PR/issue numbers like `(#56)` when present.
-            - Ignore automatic version-bump commits (`chore(release): bump version to ...`).
-            - Do NOT invent changes not present in git history or diffs.
-            - Do NOT include a `Full Changelog` footer link (it will be appended automatically).
-            - Only write `release-notes.md` and do not modify any tracked repository files.
+          Git range to inspect:
+          - Previous release tag: ${PREVIOUS_TAG:-"(none — initial public release)"}
+          - Target commit: ${NOTES_TO}
+          - If there is a previous release tag, run \`git log --no-merges --stat ${PREVIOUS_TAG}..${NOTES_TO}\` and \`git diff ${PREVIOUS_TAG}..${NOTES_TO} -- . ':!Cargo.lock' ':!pnpm-lock.yaml' ':!*.png' ':!*.icns' ':!*.ico' ':!*.svg'\` to inspect the actual code changes.
+          - If there is no previous release tag, inspect \`README.md\`, \`git log --no-merges --oneline\`, and key files to summarize this initial public release.
+
+          Formatting rules:
+          - Do NOT include a top-level \`#\` title (GitHub displays the release title separately).
+          - Group changes under clean \`###\` Markdown headings as applicable: \`### Highlights\`, \`### Features\`, \`### Fixes\`, \`### Security\`, \`### Packaging & Maintenance\`. Omit empty sections.
+          - Write concise, user-focused bullets based on the actual code changes, preserving PR/issue numbers like \`(#56)\` when present.
+          - Ignore automatic version-bump commits (\`chore(release): bump version to ...\`).
+          - Do NOT invent changes not present in git history or diffs.
+          - Do NOT include a \`Full Changelog\` footer link (the workflow appends it automatically).
+          EOF
+          )"
+
+          claude -p \
+            --model "$CLAUDE_MODEL" \
+            --output-format text \
+            --no-session-persistence \
+            --permission-mode dontAsk \
+            --tools "Bash,Read" \
+            --allowedTools "Bash(git log *),Bash(git diff *),Bash(git show *),Read" \
+            -- "$PROMPT" > release-notes.md
 
       - name: Finalize release notes (or generate fallback)
         if: steps.meta.outputs.should_release == 'true'

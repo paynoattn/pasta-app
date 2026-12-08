@@ -2,7 +2,7 @@
 # For each release: bump pkgver, run `updpkgsums`, then `makepkg --printsrcinfo >.SRCINFO`.
 
 pkgname=pasta-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Clipboard sync across your devices over Tailscale"
 arch=('x86_64')

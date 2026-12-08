@@ -6,7 +6,7 @@
 # The AUR package is ../aur/pasta-bin, which repackages the release .deb.
 
 pkgname=pasta
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Clipboard sync across your devices over Tailscale"
 arch=('x86_64' 'aarch64')

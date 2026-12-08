@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
  "futures-util",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "pasta-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",

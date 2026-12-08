@@ -66,13 +66,13 @@ commit history since the previous `v*` tag to write user-facing release notes. I
 set or the AI step fails, it falls back automatically to conventional-commit grouping so releases
 never fail.
 
-| Name                      | Kind                | Purpose                                                                                                              |
-| ------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `CLAUDE_CODE_OAUTH_TOKEN` | Secret (optional)   | Claude Pro/Max OAuth token from `claude setup-token` (runs `anthropics/claude-code-action@v1`)                       |
-| `OPENAI_API_KEY`          | Secret (optional)   | OpenAI API key for `scripts/release-notes.mjs`                                                                       |
-| `ANTHROPIC_API_KEY`       | Secret (optional)   | Anthropic API key for `scripts/release-notes.mjs`                                                                    |
-| `CHANGELOG_PROVIDER`      | Variable (optional) | `claude-code`, `openai`, `anthropic`, or `none` (auto-detects `claude-code` → `openai` → `anthropic`)                |
-| `CHANGELOG_MODEL`         | Variable (optional) | Model ID override (defaults: `haiku` for Claude Code, `claude-haiku-5-5` for Anthropic API, `gpt-6-luna` for OpenAI) |
+| Name                      | Kind                | Purpose                                                                                                               |
+| ------------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Secret (optional)   | Claude Pro/Max OAuth token from `claude setup-token` (runs `claude -p` CLI)                                           |
+| `OPENAI_API_KEY`          | Secret (optional)   | OpenAI API key for `scripts/release-notes.mjs`                                                                        |
+| `ANTHROPIC_API_KEY`       | Secret (optional)   | Anthropic API key for `scripts/release-notes.mjs`                                                                     |
+| `CHANGELOG_PROVIDER`      | Variable (optional) | `claude-code`, `openai`, `anthropic`, or `none` (auto-detects `claude-code` → `openai` → `anthropic`)                 |
+| `CHANGELOG_MODEL`         | Variable (optional) | Model ID override (defaults: `sonnet` for Claude Code, `claude-haiku-5-5` for Anthropic API, `gpt-6-luna` for OpenAI) |
 
 To connect your Claude Code subscription:
 

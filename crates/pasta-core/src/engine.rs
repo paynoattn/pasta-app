@@ -47,10 +47,13 @@ pub enum SkipReason {
     Mode(SyncMode),
     /// Same text as the current clipboard item: a duplicate copy or an echo.
     Unchanged,
-    /// No plain text.
+    /// No plain text and no image.
     Empty,
     /// Over the item size limit even without rich flavors.
     TooLarge { bytes: usize },
+    /// Only an image, and this device doesn't sync images (#61): the setting is
+    /// off, or its clipboard can't take them.
+    ImagesOff,
     /// An item this device sent.
     OwnItem,
     /// The same item id arrived before.
@@ -96,7 +99,7 @@ impl SyncState {
     }
 
     pub fn local_copy(&mut self, copy: LocalCopy, settings: &Settings, now: UnixMillis) -> LocalOutcome {
-        if copy.flavors.plain.is_empty() {
+        if copy.flavors.is_empty() {
             return LocalOutcome::Skip(SkipReason::Empty);
         }
         let hash = copy.flavors.content_hash();
@@ -115,24 +118,43 @@ impl SyncState {
             Some(SkipReason::Mode(settings.mode))
         } else if app_id == UNIVERSAL_CLIPBOARD_APP_ID && !settings.icloud_bridge {
             Some(SkipReason::NotBridged)
+        } else if !settings.sync_images && flavors.png.is_some() && flavors.plain.is_empty() {
+            Some(SkipReason::ImagesOff)
         } else {
             None
         };
-        if keep_reason.is_none() && !flavors.fit_to(settings.max_item_bytes) {
-            return LocalOutcome::Skip(SkipReason::TooLarge { bytes });
+        if keep_reason.is_none() {
+            if !settings.sync_images {
+                flavors.drop_image();
+            }
+            if !flavors.fit_to(settings.max_item_bytes, settings.max_image_bytes) {
+                return LocalOutcome::Skip(SkipReason::TooLarge { bytes });
+            }
         }
+        // An image over the limit may have gone, leaving its text.
+        let content_hash = if flavors.png.is_some() { hash } else { flavors.content_hash() };
         let clip = Clip {
             item_id: Uuid::new_v4(),
             origin_device: self.device_id,
             origin_app: copy.source_app,
             created_at: now,
             flavors,
-            content_hash: hash,
+            content_hash,
         };
         match keep_reason {
             Some(reason) => LocalOutcome::Keep(clip, reason),
             None => LocalOutcome::Broadcast(clip),
         }
+    }
+
+    /// What of a received item this device takes: all of it, or without its
+    /// image when it doesn't sync images (`images` is false). `Err` when
+    /// nothing is left.
+    pub fn received_part(clip: Clip, images: bool) -> Result<Clip, SkipReason> {
+        if images || clip.flavors.png.is_none() {
+            return Ok(clip);
+        }
+        clip.without_image().ok_or(SkipReason::ImagesOff)
     }
 
     /// Decides whether to write a received item. `clip` must already be
@@ -417,6 +439,14 @@ impl Runner {
 
     async fn remote_clip(&mut self, from: DeviceId, clip: Clip) {
         let settings = self.settings.borrow().clone();
+        let item_id = clip.item_id;
+        let clip = match SyncState::received_part(clip, settings.sync_images && self.adapter.supports_images()) {
+            Ok(clip) => clip,
+            Err(reason) => {
+                tracing::debug!(item = %item_id, %from, ?reason, "received item not applied");
+                return;
+            }
+        };
         let previous = self.state.current();
         match self.state.remote_clip(&clip, &settings) {
             RemoteOutcome::Apply => match self.write(clip.item_id, clip.flavors.clone(), WriteKind::Normal).await {
@@ -502,6 +532,44 @@ mod tests {
         LocalCopy { flavors: Flavors::plain(text), source_app: None }
     }
 
+    /// A PNG header for 640 × 480 padded with junk to `len` bytes: enough for
+    /// validation, which only reads the signature and IHDR (#61).
+    fn fake_png(len: usize) -> Vec<u8> {
+        let mut png = crate::image::PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.resize(len.max(png.len()), 0x5a);
+        png
+    }
+
+    /// Flavors with a PNG (and `text`, unless it is empty), like a copied
+    /// screenshot or a picture with a caption (#61).
+    fn image_flavors(text: &str, png: Vec<u8>) -> Flavors {
+        if text.is_empty() {
+            Flavors::image(png)
+        } else {
+            Flavors { plain: text.into(), html: None, rtf: None, png: Some(crate::wire::Blob(png)) }
+        }
+    }
+
+    fn image_copy(text: &str, png: Vec<u8>) -> LocalCopy {
+        LocalCopy { flavors: image_flavors(text, png), source_app: None }
+    }
+
+    fn image_clip(from: DeviceId, text: &str, png: Vec<u8>) -> Clip {
+        let flavors = image_flavors(text, png);
+        Clip {
+            item_id: Uuid::new_v4(),
+            origin_device: from,
+            origin_app: None,
+            created_at: UnixMillis(1),
+            content_hash: flavors.content_hash(),
+            flavors,
+        }
+    }
+
     fn remote(from: DeviceId, text: &str) -> Clip {
         let flavors = Flavors::plain(text);
         Clip {
@@ -529,7 +597,7 @@ mod tests {
         let clip = sent(state.local_copy(copy("a"), &both, UnixMillis(5)));
         assert_eq!(clip.origin_device, me);
         assert_eq!(clip.created_at, UnixMillis(5));
-        assert!(clip.validate(both.max_item_bytes).is_ok());
+        assert!(clip.validate(&both.limits()).is_ok());
         // The app writing the same text twice (Teams, iTerm2 in ADR 0005).
         assert_eq!(state.local_copy(copy("a"), &both, UnixMillis(6)), LocalOutcome::Skip(SkipReason::Unchanged));
         sent(state.local_copy(copy("b"), &both, UnixMillis(7)));
@@ -656,12 +724,88 @@ mod tests {
             LocalOutcome::Skip(SkipReason::TooLarge { bytes: 11 })
         );
         let rich = LocalCopy {
-            flavors: Flavors { plain: "short".into(), html: Some("<b>short</b>".into()), rtf: None },
+            flavors: Flavors { plain: "short".into(), html: Some("<b>short</b>".into()), rtf: None, png: None },
             source_app: None,
         };
         let clip = sent(state.local_copy(rich, &small, UnixMillis(2)));
         assert_eq!(clip.flavors.html, None, "rich flavors dropped to fit");
         assert_eq!(state.local_copy(copy(""), &small, UnixMillis(3)), LocalOutcome::Skip(SkipReason::Empty));
+    }
+
+    #[test]
+    fn image_copies_broadcast_with_the_image_hash() {
+        let me = DeviceId::random();
+        let mut state = SyncState::new(me);
+        let both = settings(SyncMode::Both);
+        let flavors = image_flavors("", fake_png(64));
+        let hash = flavors.content_hash();
+        let clip = sent(state.local_copy(LocalCopy { flavors, source_app: None }, &both, UnixMillis(1)));
+        assert_eq!(clip.content_hash, hash, "an item with an image hashes its PNG");
+        assert_eq!(clip.origin_device, me);
+        assert!(clip.flavors.png.is_some() && clip.flavors.plain.is_empty());
+        assert!(clip.validate(&both.limits()).is_ok());
+        // The same image again is an echo, like the same text.
+        assert_eq!(
+            state.local_copy(image_copy("", fake_png(64)), &both, UnixMillis(2)),
+            LocalOutcome::Skip(SkipReason::Unchanged)
+        );
+    }
+
+    #[test]
+    fn sync_images_off_keeps_image_only_copies_and_sends_their_text() {
+        let mut state = SyncState::new(DeviceId::random());
+        let off = Settings { sync_images: false, ..Settings::default() };
+
+        // Image only: a new copy that stays on this device, image and all (#61).
+        assert!(matches!(
+            state.local_copy(image_copy("", fake_png(64)), &off, UnixMillis(1)),
+            LocalOutcome::Keep(kept, SkipReason::ImagesOff) if kept.flavors.png.is_some()
+        ));
+
+        // Image with text: broadcast as text only, with the text's hash.
+        let clip = sent(state.local_copy(image_copy("caption", fake_png(96)), &off, UnixMillis(2)));
+        assert!(clip.flavors.png.is_none(), "the image is dropped on the way out");
+        assert_eq!(clip.flavors.plain, "caption");
+        assert_eq!(clip.content_hash, Flavors::plain("caption").content_hash());
+        assert!(clip.validate(&off.limits()).is_ok());
+    }
+
+    #[test]
+    fn an_image_over_the_limit_is_skipped_unless_its_text_survives() {
+        let mut state = SyncState::new(DeviceId::random());
+        let small = Settings { max_image_bytes: 100, ..Settings::default() };
+
+        // Over the image limit with no text: nothing is left to send.
+        assert_eq!(
+            state.local_copy(image_copy("", fake_png(101)), &small, UnixMillis(1)),
+            LocalOutcome::Skip(SkipReason::TooLarge { bytes: 101 })
+        );
+
+        // The same size with text: the image goes, the text is still broadcast.
+        let clip = sent(state.local_copy(image_copy("caption", fake_png(120)), &small, UnixMillis(2)));
+        assert!(clip.flavors.png.is_none());
+        assert_eq!(clip.flavors.plain, "caption");
+        assert_eq!(clip.content_hash, Flavors::plain("caption").content_hash());
+    }
+
+    #[test]
+    fn received_part_strips_images_or_refuses_image_only_items() {
+        let peer = DeviceId::random();
+        let captioned = image_clip(peer, "caption", fake_png(64));
+
+        // A device that doesn't take images gets the text, rehashed as text.
+        let stripped = SyncState::received_part(captioned.clone(), false).unwrap();
+        assert_eq!(stripped.item_id, captioned.item_id);
+        assert!(stripped.flavors.png.is_none());
+        assert_eq!(stripped.content_hash, Flavors::plain("caption").content_hash());
+
+        // A device that takes images gets the whole item, as is.
+        let whole = SyncState::received_part(captioned.clone(), true).unwrap();
+        assert!(whole.flavors.png.is_some());
+        assert_eq!(whole, captioned);
+
+        // An image-only item leaves nothing for a device without images.
+        assert_eq!(SyncState::received_part(image_clip(peer, "", fake_png(64)), false), Err(SkipReason::ImagesOff));
     }
 
     #[derive(Default)]
@@ -746,6 +890,28 @@ mod tests {
         assert!(outbound.0.lock().unwrap().is_empty(), "sent a local-only write");
         handle.shutdown().await;
         assert!(!clipboard.is_watched(), "shutdown stops the watcher");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_images_follow_the_adapters_image_support() {
+        let clipboard = FakeClipboard::new();
+        clipboard.without_images(); // a clipboard that can't take images (#61)
+        let (handle, mut events, _outbound) = start(&clipboard);
+        let peer = DeviceId::random();
+
+        // Image with text: applied, without the image, so the text is what lands.
+        handle.remote(peer, image_clip(peer, "caption", fake_png(64)));
+        let EngineEvent::Applied { clip, .. } = events.recv().await.unwrap() else { panic!("not applied") };
+        assert!(clip.flavors.png.is_none() && clip.flavors.plain == "caption");
+        assert_eq!(clipboard.writes().len(), 1);
+        assert_eq!(clipboard.writes()[0].png, None);
+
+        // Image only: nothing is left to write, so no write and no event.
+        handle.remote(peer, image_clip(peer, "", fake_png(64)));
+        tokio::time::sleep(DEBOUNCE * 2).await;
+        assert_eq!(clipboard.writes().len(), 1, "an image-only item is refused, not applied");
+        assert!(events.try_recv().is_err(), "a refused item emits no event");
+        handle.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

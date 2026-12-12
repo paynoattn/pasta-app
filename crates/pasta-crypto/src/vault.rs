@@ -138,7 +138,7 @@ mod tests {
                 assert!(!sealed.data.windows(text.len()).any(|window| window == text), "plaintext left in sealed data");
             }
         }
-        let flavors = Flavors { plain: "hello".into(), html: Some("<b>hello</b>".into()), rtf: None };
+        let flavors = Flavors { plain: "hello".into(), html: Some("<b>hello</b>".into()), rtf: None, png: None };
         let sealed = vault.seal_flavors(&flavors).unwrap();
         assert_eq!(vault.open_flavors(&sealed).unwrap(), flavors);
         assert!(format!("{sealed:?}").starts_with("Sealed("));

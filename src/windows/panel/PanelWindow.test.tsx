@@ -33,6 +33,7 @@ function item(id: string, overrides: Partial<HistoryItemView> = {}): HistoryItem
     html: null,
     truncated: false,
     bytes: 42,
+    image: null,
     sourceApp: "Finder",
     sourceAppId: null,
     originDevice: null,
@@ -120,6 +121,49 @@ describe("PanelWindow", () => {
     const body = rich.closest(".card__body");
     expect(body?.querySelector("script")).toBeNull();
     expect(body?.innerHTML).not.toContain("alert");
+  });
+
+  it("renders an image card with its thumbnail and dimensions in the footer", async () => {
+    // A fixture data URL; the panel shows whatever Rust sends (#61).
+    const thumbnail = "data:image/png;base64,Zml4dHVyZS1pbWFnZQ==";
+    historyList.mockResolvedValue([
+      item("00000000-0000-4000-8000-000000000003", {
+        kind: "image",
+        preview: "",
+        bytes: 614_400,
+        image: { width: 640, height: 480, thumbnail },
+      }),
+    ]);
+    render(<PanelWindow />);
+
+    const img = await screen.findByRole("img", { name: "Copied image" });
+    expect(img.getAttribute("src")).toBe(thumbnail);
+    // The footer shows the dimensions and the PNG's size.
+    expect(screen.getByText("640 × 480 · 600 KB")).toBeInstanceOf(HTMLElement);
+  });
+
+  it("shows a placeholder instead of a thumbnail that is missing", async () => {
+    historyList.mockResolvedValue([
+      item("00000000-0000-4000-8000-000000000003", {
+        kind: "image",
+        preview: "",
+        bytes: 9 * 1024 * 1024,
+        image: { width: 12_000, height: 8_000, thumbnail: null },
+      }),
+    ]);
+    render(<PanelWindow />);
+
+    expect(await screen.findByText("Image")).toBeInstanceOf(HTMLElement);
+    expect(screen.queryByRole("img", { name: "Copied image" })).toBeNull();
+  });
+
+  it("the Images chip passes the images filter to historyList", async () => {
+    const { user } = await rendered();
+    historyList.mockClear();
+
+    await user.click(screen.getByRole("radio", { name: "Images" }));
+
+    await waitFor(() => expect(historyList).toHaveBeenCalledExactlyOnceWith(null, "images", 200));
   });
 
   it("shows the paste target from the context", async () => {

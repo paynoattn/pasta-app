@@ -44,6 +44,8 @@ zeroize = { version = "1.9", features = ["derive"] }
 subtle = "2.6"
 libc = "0.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
+# Image sync (#61): PNG for the wire and thumbnails; BMP for Windows DIBs.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

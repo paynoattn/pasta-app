@@ -153,6 +153,11 @@ pub fn set_add_to_history(state: State<'_, AppState>, on: bool) -> Result<()> {
 }
 
 #[tauri::command]
+pub fn set_sync_images(state: State<'_, AppState>, on: bool) -> Result<()> {
+    runtime(&state)?.set_sync_images(on)
+}
+
+#[tauri::command]
 pub fn set_history_prefs(state: State<'_, AppState>, max_items: usize, keep_days: Option<u32>) -> Result<()> {
     runtime(&state)?.set_history_prefs(max_items, keep_days)
 }
@@ -429,6 +434,7 @@ macro_rules! all_commands {
             $crate::commands::set_privacy,
             $crate::commands::running_apps,
             $crate::commands::set_add_to_history,
+            $crate::commands::set_sync_images,
             $crate::commands::set_history_prefs,
             $crate::commands::set_icloud_bridge,
             $crate::commands::set_device_name,

@@ -61,6 +61,8 @@ const settings: SettingsView = {
   thisDevice: { mode: "both", effectiveMode: "both", ttlSecs: null, pausedUntil: null },
   ttlChoices: [3600, null],
   addToHistory: true,
+  syncImages: true,
+  maxImageBytes: 10 * 1024 * 1024,
   skipSensitive: true,
   excludedApps: [],
   builtinExcluded: [],
@@ -133,6 +135,7 @@ describe("TrayWindow", () => {
         html: null,
         truncated: false,
         bytes: 17,
+        image: null,
         sourceApp: "Finder",
         sourceAppId: null,
         originDevice: "win-workstation",
@@ -150,6 +153,34 @@ describe("TrayWindow", () => {
         false,
       ),
     );
+  });
+
+  it("shows an image row with its thumbnail and dimensions", async () => {
+    // A fixture data URL; the tray shows whatever Rust sends (#61).
+    const thumbnail = "data:image/png;base64,Zml4dHVyZS1pbWFnZQ==";
+    historyList.mockResolvedValue([
+      {
+        id: "00000000-0000-4000-8000-000000000004",
+        kind: "image",
+        preview: "",
+        html: null,
+        truncated: false,
+        bytes: 614_400,
+        image: { width: 640, height: 480, thumbnail },
+        sourceApp: "Snipping Tool",
+        sourceAppId: null,
+        originDevice: "win-workstation",
+        received: true,
+        createdAt: Date.now() - 60_000,
+        expiresAt: null,
+      },
+    ]);
+    await rendered();
+
+    const row = await screen.findByRole("button", { name: /Image · 640 × 480/ });
+    const thumb = row.querySelector("img");
+    expect(thumb?.getAttribute("src")).toBe(thumbnail);
+    expect(thumb?.getAttribute("alt")).toBe("");
   });
 
   it("opens the settings window with the add-device section from the tray", async () => {

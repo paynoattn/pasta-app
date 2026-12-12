@@ -15,6 +15,7 @@ pub mod device;
 pub mod engine;
 pub mod expiry;
 pub mod history;
+pub mod image;
 pub mod protocol;
 pub mod remote;
 pub mod rtf;

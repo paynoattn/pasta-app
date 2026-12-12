@@ -42,7 +42,7 @@ fn main() {
     for (label, add_to_history) in [("recorded", true), ("password hint", false)] {
         adapter.configure(&AdapterOptions { add_to_history, ..AdapterOptions::default() });
         let marker = format!("pasta-probe-{}", uuid::Uuid::new_v4());
-        let flavors = Flavors { plain: marker.clone(), html: Some(format!("<b>{marker}</b>")), rtf: None };
+        let flavors = Flavors { plain: marker.clone(), html: Some(format!("<b>{marker}</b>")), rtf: None, png: None };
         let before = seen.load(Ordering::SeqCst);
         let receipt = adapter.write(uuid::Uuid::new_v4(), &flavors).expect("write");
         std::thread::sleep(Duration::from_millis(800));

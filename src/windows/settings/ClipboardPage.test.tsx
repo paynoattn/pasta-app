@@ -43,6 +43,8 @@ const settingsView: SettingsView = {
   thisDevice: { mode: "both", effectiveMode: "both", ttlSecs: null, pausedUntil: null },
   ttlChoices: [3600, null],
   addToHistory: true,
+  syncImages: true,
+  maxImageBytes: 10 * 1024 * 1024,
   skipSensitive: true,
   excludedApps: [{ id: "org.example.private-app", name: "Private App" }],
   builtinExcluded: [],
@@ -91,6 +93,8 @@ describe("ClipboardPage on Linux", () => {
     // The toggle follows the settings; turning it off also changes what expiry means.
     const toggle = screen.getByRole("switch", { name: "Add received items to Klipper" });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
+    // Image sync is Windows-only so far (#61).
+    expect(screen.queryByRole("switch", { name: "Sync images" })).toBeNull();
     expect(screen.getByText(/Klipper can't remove a single entry/)).toBeInstanceOf(HTMLElement);
     expect(
       screen.getByText("Clears every received item from the clipboard at once."),

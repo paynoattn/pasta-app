@@ -89,6 +89,7 @@ cargo run -p pasta-clipboard --example adapter_probe -- write
 
 - The M2 checklist for real hardware is [`testing/manual-m2.md`](testing/manual-m2.md);
   the security review checklist is in [`SECURITY-MODEL.md`](SECURITY-MODEL.md).
+- The image sync checklist (#61) is [`testing/manual-images.md`](testing/manual-images.md).
 
 ## Running the MVP
 

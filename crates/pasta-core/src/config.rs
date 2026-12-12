@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::device::{DeviceId, SyncMode, UnixMillis};
-use crate::protocol::DEFAULT_MAX_ITEM_BYTES;
+use crate::protocol::{DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_ITEM_BYTES, Limits};
 use crate::remote::{ConfigUpdate, DeviceSettings, MAX_COUNTER_STEP, SettingsVersion, effective_mode};
 
 /// TCP port Pasta listens on, on each tailnet address.
@@ -31,6 +31,12 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "default_max_item_bytes")]
     pub max_item_bytes: usize,
+    /// Copied images are sent, and received ones applied (#61). On by default.
+    #[serde(default = "yes")]
+    pub sync_images: bool,
+    /// Images bigger than this (as PNG) are neither sent nor accepted (#61).
+    #[serde(default = "default_max_image_bytes")]
+    pub max_image_bytes: usize,
     /// `tracing` filter, e.g. `info` or `pasta_net=debug`.
     #[serde(default)]
     pub log_level: Option<String>,
@@ -152,6 +158,8 @@ impl Config {
             ttl_secs: None,
             port: DEFAULT_PORT,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
+            sync_images: true,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             log_level: None,
             known_peers: BTreeMap::new(),
             paused_until: None,
@@ -179,6 +187,8 @@ impl Config {
             mode: effective_mode(self.mode, self.paused_until, now),
             port: self.port,
             max_item_bytes: self.max_item_bytes,
+            max_image_bytes: self.max_image_bytes,
+            sync_images: self.sync_images,
             excluded_apps: self.privacy.excluded_apps.iter().map(|app| app.id.to_lowercase()).collect(),
             icloud_bridge: self.icloud_bridge,
         }
@@ -241,6 +251,10 @@ fn default_max_item_bytes() -> usize {
     DEFAULT_MAX_ITEM_BYTES
 }
 
+fn default_max_image_bytes() -> usize {
+    DEFAULT_MAX_IMAGE_BYTES
+}
+
 /// The live-reloadable part of [`Config`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -248,6 +262,9 @@ pub struct Settings {
     pub mode: SyncMode,
     pub port: u16,
     pub max_item_bytes: usize,
+    pub max_image_bytes: usize,
+    /// Send and apply images (#61).
+    pub sync_images: bool,
     /// Lowercase ids of apps whose copies are never sent or stored (#36).
     pub excluded_apps: Arc<[String]>,
     /// macOS: send Universal Clipboard items to the tailnet (#41).
@@ -258,6 +275,11 @@ impl Settings {
     pub fn excludes(&self, app_id: &str) -> bool {
         !app_id.is_empty() && self.excluded_apps.iter().any(|id| id.eq_ignore_ascii_case(app_id))
     }
+
+    /// The size limits items are sent and received under.
+    pub fn limits(&self) -> Limits {
+        Limits { max_item_bytes: self.max_item_bytes, max_image_bytes: self.max_image_bytes }
+    }
 }
 
 impl Default for Settings {
@@ -266,6 +288,8 @@ impl Default for Settings {
             mode: SyncMode::default(),
             port: DEFAULT_PORT,
             max_item_bytes: DEFAULT_MAX_ITEM_BYTES,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            sync_images: true,
             excluded_apps: Arc::from(Vec::new()),
             icloud_bridge: false,
         }
@@ -433,5 +457,7 @@ mod tests {
         assert_eq!(config.pending_updates, BTreeMap::new());
         assert_eq!(config.history, HistoryPrefs::default());
         assert!(!config.icloud_bridge && !config.setup_done && config.add_to_history);
+        // Images (#61) sync by default, up to 10 MiB.
+        assert!(config.sync_images && config.max_image_bytes == 10 * 1024 * 1024);
     }
 }

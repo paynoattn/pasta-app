@@ -216,7 +216,7 @@ fn read(pasteboard: &NSPasteboard, options: &AdapterOptions) -> Option<LocalCopy
     // SAFETY: `NSPasteboardTypeRTF` is an immutable AppKit constant extern static.
     let rtf_type = unsafe { NSPasteboardTypeRTF };
     let rtf = pasteboard.dataForType(rtf_type).map(|data| String::from_utf8_lossy(&data.to_vec()).into_owned());
-    Some(LocalCopy { flavors: Flavors { plain, html, rtf }, source_app })
+    Some(LocalCopy { flavors: Flavors { plain, html, rtf, png: None }, source_app })
 }
 
 /// The app in front when the copy was seen. Also used by the panel (#39).

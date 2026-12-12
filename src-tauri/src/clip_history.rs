@@ -3,22 +3,45 @@
 //! On macOS every copy and received item goes into the encrypted history
 //! store; elsewhere only the latest received items are kept, sealed in memory,
 //! for the tray flyout. Previews sent to the UI are capped; the full item
-//! stays in Rust until it is pasted.
+//! stays in Rust until it is pasted. Images (#61) are shown as thumbnails.
 
 use base64::Engine as _;
 use pasta_core::clip::{Flavors, ItemKind};
 use pasta_core::clipboard::WriteKind;
 use pasta_core::device::{DeviceId, UnixMillis};
 use pasta_core::history::HistoryEntry;
+use pasta_core::image::ImageInfo;
 use pasta_core::protocol::Clip;
+use pasta_crypto::vault;
 use pasta_store::history::{HistoryItem, HistoryQuery};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use ts_rs::TS;
 use uuid::Uuid;
 
 use crate::runtime::{HISTORY_CHANGED, Runtime};
-use crate::views::{HTML_PREVIEW_BYTES, HistoryFilterView, HistoryItemView, PREVIEW_BYTES, clip_str};
+use crate::views::{HTML_PREVIEW_BYTES, HistoryFilterView, HistoryItemView, ImageView, PREVIEW_BYTES, clip_str};
+
+/// Most image bytes the in-memory recent list keeps (Windows and Linux): older
+/// images leave the list once their sizes add up to more.
+const RECENT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// A received item in the in-memory recent list. The image is sealed apart
+/// from the rest, so listing never opens it.
+#[derive(Debug)]
+pub(crate) struct RecentItem {
+    /// A [`RecentSummary`].
+    summary: vault::Sealed,
+    png: Option<vault::Sealed>,
+    image_bytes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecentSummary {
+    /// Without the image.
+    flavors: Flavors,
+    image: Option<ImageInfo>,
+}
 
 /// What happened when the user picked an item (#39).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -35,7 +58,13 @@ pub enum PasteOutcome {
 impl Runtime {
     /// Adds a local copy or a received item to the history.
     pub(crate) fn store_item(&self, clip: &Clip, received: bool) {
+        // Without a history, only received items are kept (in the recent list).
+        if self.history.is_none() && !received {
+            return;
+        }
         let now = UnixMillis::now();
+        // Decodes the image for its thumbnail: tens of milliseconds for a screenshot.
+        let image = clip.flavors.png.as_ref().and_then(|png| ImageInfo::of(&png.0));
         if let Some(history) = &self.history {
             let expires_at = if received {
                 self.ledger
@@ -56,6 +85,7 @@ impl Runtime {
                 origin_device: clip.origin_device,
                 content_hash: clip.content_hash,
                 received,
+                image,
             };
             match history.insert(&item) {
                 // The replaced row's item is gone from the history; its expiry has nothing left to do.
@@ -68,16 +98,30 @@ impl Runtime {
             }
             self.prune_history();
         } else if received {
-            match self.vault.seal_flavors(&clip.flavors) {
+            match self.seal_recent(&clip.flavors, image) {
                 Ok(content) => {
-                    self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(HistoryEntry {
+                    let mut recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    recent.push(HistoryEntry {
                         item_id: clip.item_id,
                         origin_device: clip.origin_device,
                         origin_app: clip.origin_app.clone(),
                         at: now,
                         content,
                         content_hash: clip.content_hash,
-                    })
+                    });
+                    // Newest first: once the images add up to too much, the older ones go.
+                    let mut total = 0usize;
+                    let over: Vec<Uuid> = recent
+                        .iter()
+                        .filter(|entry| {
+                            total = total.saturating_add(entry.content.image_bytes);
+                            entry.content.image_bytes > 0 && total > RECENT_IMAGE_BYTES
+                        })
+                        .map(|entry| entry.item_id)
+                        .collect();
+                    for id in over {
+                        recent.remove(id);
+                    }
                 }
                 Err(err) => tracing::warn!(item = %clip.item_id, error = %err, "left an item out of the recent list"),
             }
@@ -116,6 +160,30 @@ impl Runtime {
         }
     }
 
+    fn seal_recent(&self, flavors: &Flavors, image: Option<ImageInfo>) -> Result<RecentItem, vault::VaultError> {
+        let mut text = flavors.clone();
+        let png = text.png.take();
+        let summary = RecentSummary { flavors: text, image };
+        let mut json = zeroize::Zeroizing::new(Vec::with_capacity(summary.flavors.byte_len().saturating_mul(2) + 1024));
+        // Serialising plain data into a Vec can't fail.
+        let _ = serde_json::to_writer(&mut *json, &summary);
+        let image_bytes = png.as_ref().map_or(0, |png| png.0.len());
+        let png = match png {
+            Some(mut png) => {
+                let sealed = self.vault.seal(&png.0);
+                zeroize::Zeroize::zeroize(&mut png.0);
+                Some(sealed?)
+            }
+            None => None,
+        };
+        Ok(RecentItem { summary: self.vault.seal(&json)?, png, image_bytes })
+    }
+
+    fn open_recent_summary(&self, item: &RecentItem) -> Option<RecentSummary> {
+        let json = self.vault.open(&item.summary).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+
     /// Received items kept in memory, for the flyout on Windows and Linux.
     fn recent_views(&self, limit: usize) -> Vec<HistoryItemView> {
         let recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -123,7 +191,7 @@ impl Runtime {
             .iter()
             .take(limit)
             .filter_map(|entry| {
-                let flavors = self.vault.open_flavors(&entry.content).ok()?;
+                let RecentSummary { flavors, image } = self.open_recent_summary(&entry.content)?;
                 let item = HistoryItem {
                     item_id: entry.item_id,
                     created_at: entry.at,
@@ -133,6 +201,7 @@ impl Runtime {
                     origin_device: entry.origin_device,
                     content_hash: entry.content_hash,
                     received: true,
+                    image,
                 };
                 Some(self.item_view(&item))
             })
@@ -161,13 +230,21 @@ impl Runtime {
             (None, None) => None,
         };
         let kind: ItemKind = item.kind();
+        let image = item.image.as_ref().map(|image| ImageView {
+            width: image.width,
+            height: image.height,
+            thumbnail: image.thumbnail.as_ref().map(|thumbnail| {
+                format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&thumbnail.0))
+            }),
+        });
         HistoryItemView {
             id: item.item_id.to_string(),
             kind: kind.into(),
             truncated: preview.len() < flavors.plain.len(),
             preview,
             html,
-            bytes: flavors.byte_len(),
+            bytes: flavors.text_len() + item.image.as_ref().map_or(0, |image| image.bytes),
+            image,
             source_app: item.source_app.as_ref().map(|app| app.name.clone()).filter(|name| !name.is_empty()),
             source_app_id: item.source_app.as_ref().map(|app| app.id.clone()).filter(|id| !id.is_empty()),
             origin_device: self.device_label(item.origin_device),
@@ -187,7 +264,12 @@ impl Runtime {
             None => {
                 let recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let entry = recent.iter().find(|entry| entry.item_id == item_id).ok_or("that item is gone")?;
-                self.vault.open_flavors(&entry.content).map_err(|err| err.to_string())
+                let mut summary = self.open_recent_summary(&entry.content).ok_or("that item doesn't open")?;
+                if let Some(png) = &entry.content.png {
+                    let png = self.vault.open(png).map_err(|err| err.to_string())?;
+                    summary.flavors.png = Some(pasta_core::wire::Blob(png.to_vec()));
+                }
+                Ok(summary.flavors)
             }
         }
     }
@@ -195,7 +277,8 @@ impl Runtime {
     /// Puts an item back on the clipboard without syncing it.
     pub async fn copy_item(&self, item_id: Uuid, plain_only: bool) -> Result<(), String> {
         let mut flavors = self.full_item(item_id)?;
-        if plain_only {
+        // "Paste as plain text" on an image pastes the image.
+        if plain_only && flavors.png.is_none() {
             flavors = Flavors::plain(std::mem::take(&mut flavors.plain));
         }
         let node = self.node.lock().await;

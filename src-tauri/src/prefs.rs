@@ -132,6 +132,10 @@ impl Runtime {
         self.save("the setting", |config| config.add_to_history = on)
     }
 
+    pub fn set_sync_images(&self, on: bool) -> Result<(), String> {
+        self.save("the setting", |config| config.sync_images = on)
+    }
+
     pub fn set_history_prefs(&self, max_items: usize, keep_days: Option<u32>) -> Result<(), String> {
         if !(10..=10_000).contains(&max_items) {
             return Err("keep between 10 and 10,000 items".into());

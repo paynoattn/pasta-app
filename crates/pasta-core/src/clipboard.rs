@@ -47,11 +47,19 @@ pub struct AdapterOptions {
     /// macOS: items Pasta writes may travel on through Universal Clipboard,
     /// and Universal Clipboard items are reported as copies.
     pub icloud_bridge: bool,
+    /// Report copied images (#61). Off: copies without text aren't read at all.
+    pub images: bool,
 }
 
 impl Default for AdapterOptions {
     fn default() -> Self {
-        Self { skip_sensitive: true, excluded_apps: Vec::new(), add_to_history: true, icloud_bridge: false }
+        Self {
+            skip_sensitive: true,
+            excluded_apps: Vec::new(),
+            add_to_history: true,
+            icloud_bridge: false,
+            images: true,
+        }
     }
 }
 
@@ -122,7 +130,9 @@ pub trait ClipboardAdapter: Send + Sync + 'static {
     fn watch(&self, sink: CopySink) -> Result<Watch, ClipboardError>;
 
     /// Makes `flavors` the current clipboard item, so it lands in the OS history.
-    /// The watcher must not report this write back as a local copy.
+    /// The watcher must not report this write back as a local copy. Adapters
+    /// that don't [support images](ClipboardAdapter::supports_images) are
+    /// never handed one by the engine.
     fn write(&self, item_id: Uuid, flavors: &Flavors) -> Result<WriteReceipt, ClipboardError>;
 
     /// Removes a written item from the OS history, and clears the clipboard if
@@ -143,5 +153,11 @@ pub trait ClipboardAdapter: Send + Sync + 'static {
 
     fn status(&self) -> ClipboardStatus {
         ClipboardStatus::default()
+    }
+
+    /// Whether this adapter reports copied images and can write them (#61).
+    /// Devices whose adapter can't are sent items without their image.
+    fn supports_images(&self) -> bool {
+        false
     }
 }

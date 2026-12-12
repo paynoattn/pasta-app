@@ -39,7 +39,7 @@ fn main() {
     if mode == "write" {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or_default();
         let marker = format!("pasta-probe-{stamp}");
-        let flavors = Flavors { plain: marker.clone(), html: Some(format!("<b>{marker}</b>")), rtf: None };
+        let flavors = Flavors { plain: marker.clone(), html: Some(format!("<b>{marker}</b>")), rtf: None, png: None };
         let started = std::time::Instant::now();
         match adapter.write(uuid::Uuid::new_v4(), &flavors) {
             Ok(receipt) => {

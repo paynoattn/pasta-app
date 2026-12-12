@@ -38,7 +38,7 @@ impl Node {
     ) -> Result<(Self, mpsc::UnboundedReceiver<NodeEvent>), ClipboardError> {
         let device_id = options.device.id;
         let settings = options.settings.clone();
-        let (network, mut net_events) = Network::start(options, discovery, verifier);
+        let (network, mut net_events) = Network::start(options, adapter.supports_images(), discovery, verifier);
         let outbound: Arc<dyn Outbound> = Arc::new(network.clone());
         let (engine, mut engine_events) = match engine::spawn(device_id, settings, adapter, outbound) {
             Ok(started) => started,

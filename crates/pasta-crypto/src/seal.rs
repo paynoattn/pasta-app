@@ -72,6 +72,7 @@ impl ChainKeys {
         let estimate = match inner {
             Inner::Clip(clip) => clip.flavors.byte_len().saturating_mul(2).saturating_add(4096),
             Inner::Members(list) => list.records.len().saturating_mul(512).saturating_add(4096),
+            Inner::ClipPart(part) => part.data.0.len().div_ceil(3).saturating_mul(4).saturating_add(256),
             Inner::Settings(_) | Inner::ConfigUpdate(_) => 1024,
         };
         let mut plaintext = Zeroizing::new(Vec::with_capacity(estimate));
@@ -144,7 +145,7 @@ impl ReplayGuard {
 mod tests {
     use pasta_core::chain::MemberList;
     use pasta_core::clip::Flavors;
-    use pasta_core::protocol::{Clip, DEFAULT_MAX_ITEM_BYTES};
+    use pasta_core::protocol::{Clip, DEFAULT_MAX_ITEM_BYTES, Limits};
 
     use super::*;
 
@@ -171,7 +172,7 @@ mod tests {
         let received = Envelope::decode(&frame, DEFAULT_MAX_ITEM_BYTES).unwrap();
         let inner = chain.open_envelope(&received).unwrap();
         assert_eq!(inner, clip_with_id(&inner, me, canary));
-        inner.validate(me, DEFAULT_MAX_ITEM_BYTES).unwrap();
+        inner.validate(me, &Limits::default()).unwrap();
 
         let members = chain.seal_envelope(me, &Inner::Members(MemberList::default()));
         assert_eq!(chain.open_envelope(&members).unwrap(), Inner::Members(MemberList::default()));
@@ -209,6 +210,25 @@ mod tests {
             // Nothing about the mode, expiry or signature travels in the clear.
             assert!(!frame.contains("receive") && !frame.contains("config_update"), "kind on the wire");
         }
+    }
+
+    /// #61: a full sealed `clip_part` decodes however small the receiver's text limit is.
+    #[test]
+    fn a_full_part_fits_the_smallest_frame_limit() {
+        use pasta_core::protocol::{ClipPart, PART_BYTES};
+        use pasta_core::wire::Blob;
+
+        let chain = ChainKeys::generate();
+        let me = DeviceId::random();
+        let part = Inner::ClipPart(ClipPart {
+            transfer_id: Uuid::new_v4(),
+            index: 0,
+            count: 2,
+            data: Blob(vec![0xff; PART_BYTES]),
+        });
+        let frame = chain.seal_envelope(me, &part).encode();
+        let decoded = Envelope::decode(&frame, 4096).unwrap();
+        assert_eq!(chain.open_envelope(&decoded).unwrap(), part);
     }
 
     fn clip_with_id(inner: &Inner, me: DeviceId, text: &str) -> Inner {

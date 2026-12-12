@@ -67,6 +67,8 @@ const settingsView: SettingsView = {
   thisDevice: { mode: "both", effectiveMode: "both", ttlSecs: null, pausedUntil: null },
   ttlChoices: [3600, null],
   addToHistory: true,
+  syncImages: true,
+  maxImageBytes: 10 * 1024 * 1024,
   skipSensitive: true,
   excludedApps: [],
   builtinExcluded: [],

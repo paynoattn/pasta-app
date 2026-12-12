@@ -120,6 +120,10 @@ export function setAddToHistory(on: boolean): Promise<void> {
   return invoke<void>("set_add_to_history", { on });
 }
 
+export function setSyncImages(on: boolean): Promise<void> {
+  return invoke<void>("set_sync_images", { on });
+}
+
 export function setHistoryPrefs(maxItems: number, keepDays: number | null): Promise<void> {
   return invoke<void>("set_history_prefs", { maxItems, keepDays });
 }

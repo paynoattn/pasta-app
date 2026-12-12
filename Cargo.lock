@@ -3094,6 +3094,7 @@ dependencies = [
 name = "pasta-clipboard"
 version = "0.1.1"
 dependencies = [
+ "image",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -3108,6 +3109,7 @@ dependencies = [
  "wayland-protocols",
  "windows",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -3116,6 +3118,7 @@ version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "hmac",
+ "image",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3155,6 +3158,7 @@ dependencies = [
 name = "pasta-net"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "fastrand",
  "futures-util",
  "pasta-core",

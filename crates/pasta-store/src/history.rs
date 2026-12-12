@@ -8,12 +8,17 @@
 //! Search decrypts rows one at a time, newest first, and matches in memory
 //! (ADR 0011): an FTS index would keep the text on disk in the clear. Every
 //! decrypted copy is wiped when dropped.
+//!
+//! An image (#61) is sealed in its own column, so listing and searching never
+//! decrypt it; the sealed value carries its size and a thumbnail instead.
+//! [`HistoryStore::get`] puts the image back.
 
 use std::sync::Arc;
 
 use pasta_core::clip::{ContentHash, Flavors, ItemKind, SourceApp};
 use pasta_core::device::{DeviceId, UnixMillis};
-use pasta_core::wire::Bytes;
+use pasta_core::image::ImageInfo;
+use pasta_core::wire::{Blob, Bytes};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,11 +39,14 @@ pub struct HistoryItem {
     pub content_hash: ContentHash,
     /// Came from another device rather than a copy on this one.
     pub received: bool,
+    /// The image's size and thumbnail (#61). [`HistoryStore::list`] leaves the
+    /// image itself out of `flavors`; [`HistoryStore::get`] includes it.
+    pub image: Option<ImageInfo>,
 }
 
 impl HistoryItem {
     pub fn kind(&self) -> ItemKind {
-        ItemKind::of(&self.flavors)
+        if self.image.is_some() { ItemKind::Image } else { ItemKind::of(&self.flavors) }
     }
 }
 
@@ -51,6 +59,7 @@ pub enum HistoryFilter {
     Text,
     Links,
     Code,
+    Images,
     /// Received from the user's other devices.
     FromOtherDevices,
 }
@@ -82,6 +91,8 @@ struct Stored {
     content_hash: ContentHash,
     #[serde(default)]
     received: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<ImageInfo>,
 }
 
 pub struct HistoryStore {
@@ -100,7 +111,8 @@ impl HistoryStore {
     }
 
     /// Adds an item at the top. Copying the newest item's text again replaces
-    /// that item instead of repeating it.
+    /// that item instead of repeating it. An item with an image and no
+    /// [`HistoryItem::image`] gets one made here, which decodes the image.
     pub fn insert(&self, item: &HistoryItem) -> Result<Inserted, DbError> {
         let mut outcome = Inserted::New;
         if let Some(newest) = self.newest()?
@@ -110,46 +122,81 @@ impl HistoryStore {
             self.remove(newest.item_id)?;
             outcome = Inserted::Replaced(newest.item_id);
         }
+        let mut flavors = item.flavors.clone();
+        let png = flavors.png.take();
+        let image = match (&png, &item.image) {
+            (Some(_), Some(info)) => Some(info.clone()),
+            (Some(png), None) => ImageInfo::of(&png.0),
+            (None, _) => None,
+        };
+        // Sealed apart from the rest; never in the JSON that listing decrypts.
+        let sealed_image = png.as_ref().map(|png| {
+            let (nonce, sealed) = pasta_crypto::seal::seal(self.db.key(), &image_aad(item.item_id), &png.0);
+            let mut out = nonce.0.to_vec();
+            out.extend_from_slice(&sealed);
+            out
+        });
+        if let Some(mut png) = png {
+            zeroize::Zeroize::zeroize(&mut png.0);
+        }
         let stored = Stored {
-            flavors: item.flavors.clone(),
+            flavors,
             source_app: item.source_app.clone(),
             origin_device: item.origin_device,
             content_hash: item.content_hash,
             received: item.received,
+            image,
         };
-        let mut json = Zeroizing::new(Vec::with_capacity(item.flavors.byte_len().saturating_mul(2) + 512));
+        let mut json = Zeroizing::new(Vec::with_capacity(stored.flavors.byte_len().saturating_mul(2) + 512));
         serde_json::to_writer(&mut *json, &stored).map_err(|_| self.corrupt(item.item_id))?;
         let (nonce, sealed) = pasta_crypto::seal::seal(self.db.key(), &aad(item.item_id), &json);
         self.db
             .lock()
             .execute(
-                "INSERT INTO history (item_id, created_at, expires_at, nonce, value) VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO history (item_id, created_at, expires_at, nonce, value, image)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (item_id) DO UPDATE SET created_at = excluded.created_at,
-                   expires_at = excluded.expires_at, nonce = excluded.nonce, value = excluded.value",
+                   expires_at = excluded.expires_at, nonce = excluded.nonce, value = excluded.value,
+                   image = excluded.image",
                 params![
                     item.item_id.to_string(),
                     millis(item.created_at),
                     item.expires_at.map(millis),
                     &nonce.0[..],
-                    sealed
+                    sealed,
+                    sealed_image
                 ],
             )
             .map_err(|e| self.db.sqlite(e))?;
         Ok(outcome)
     }
 
+    /// One item, with its image if it has one.
     pub fn get(&self, item_id: Uuid) -> Result<Option<HistoryItem>, DbError> {
         let row = self
             .db
             .lock()
             .query_row(
-                "SELECT item_id, created_at, expires_at, nonce, value FROM history WHERE item_id = ?1",
+                "SELECT item_id, created_at, expires_at, nonce, value, image FROM history WHERE item_id = ?1",
                 params![item_id.to_string()],
-                Row::read,
+                |row| Ok((Row::read(row)?, row.get::<_, Option<Vec<u8>>>(5)?)),
             )
             .optional()
             .map_err(|e| self.db.sqlite(e))?;
-        row.map(|row| self.open(row)).transpose()
+        let Some((row, image)) = row else { return Ok(None) };
+        let mut item = self.open(row)?;
+        if let Some(sealed) = image {
+            let corrupt = || self.corrupt(item_id);
+            if sealed.len() < 24 {
+                return Err(corrupt());
+            }
+            let (nonce, ciphertext) = sealed.split_at(24);
+            let nonce = Bytes(<[u8; 24]>::try_from(nonce).map_err(|_| corrupt())?);
+            let png = pasta_crypto::seal::open(self.db.key(), &nonce, &image_aad(item_id), ciphertext)
+                .map_err(|_| corrupt())?;
+            item.flavors.png = Some(Blob(png.to_vec()));
+        }
+        Ok(Some(item))
     }
 
     fn newest(&self) -> Result<Option<HistoryItem>, DbError> {
@@ -307,6 +354,7 @@ impl HistoryStore {
             origin_device: stored.origin_device,
             content_hash: stored.content_hash,
             received: stored.received,
+            image: stored.image,
         })
     }
 
@@ -345,6 +393,13 @@ fn aad(item_id: Uuid) -> Vec<u8> {
     aad
 }
 
+/// Differs from [`aad`], so an item's image and its other values can't be swapped.
+fn image_aad(item_id: Uuid) -> Vec<u8> {
+    let mut aad = b"pasta/store/v1/history-image/".to_vec();
+    aad.extend_from_slice(item_id.as_bytes());
+    aad
+}
+
 /// A lowercase copy that is wiped when dropped.
 fn lowercase(text: &str) -> Zeroizing<String> {
     Zeroizing::new(text.to_lowercase())
@@ -356,6 +411,7 @@ fn matches(item: &HistoryItem, filter: HistoryFilter, needle: Option<&str>) -> b
         HistoryFilter::Text => item.kind() == ItemKind::Text,
         HistoryFilter::Links => item.kind() == ItemKind::Link,
         HistoryFilter::Code => item.kind() == ItemKind::Code,
+        HistoryFilter::Images => item.kind() == ItemKind::Image,
         HistoryFilter::FromOtherDevices => item.received,
     };
     if !kind_ok {
@@ -389,11 +445,37 @@ mod tests {
             source_app: Some(SourceApp { name: "Notes".into(), id: "com.apple.Notes".into() }),
             origin_device: DeviceId::random(),
             received: false,
+            image: None,
         }
     }
 
     fn texts(items: &[HistoryItem]) -> Vec<&str> {
         items.iter().map(|item| item.flavors.plain.as_str()).collect()
+    }
+
+    /// A real 1 × 1 RGBA PNG (one teal pixel): small enough to embed, valid
+    /// enough that `insert` can decode it for a thumbnail (#61).
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xd0, 0xf2, 0x0b, 0xf8, 0x0f, 0x00, 0x03, 0x36, 0x01, 0xc8,
+        0x7f, 0xf6, 0x3f, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn image_item(at: u64) -> HistoryItem {
+        let flavors = Flavors::image(TINY_PNG.to_vec());
+        HistoryItem {
+            item_id: Uuid::new_v4(),
+            created_at: UnixMillis(at),
+            expires_at: None,
+            content_hash: flavors.content_hash(),
+            flavors,
+            source_app: None,
+            origin_device: DeviceId::random(),
+            received: false,
+            // `insert` makes the image's info (dims, size, thumbnail) from the PNG.
+            image: None,
+        }
     }
 
     #[test]
@@ -407,6 +489,46 @@ mod tests {
         let bytes = std::fs::read(dir.path().join("pasta.db")).unwrap();
         assert!(!bytes.windows(canary.len()).any(|window| window == canary.as_bytes()), "plaintext on disk");
         assert!(!bytes.windows(5).any(|window| window == b"Notes"), "source app on disk");
+    }
+
+    #[test]
+    fn stores_images_sealed_and_restores_them_on_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = store(dir.path());
+        let item = image_item(1);
+        history.insert(&item).unwrap();
+
+        // Listing shows the image's info but never decrypts the PNG itself (#61).
+        let listed = history.list(&HistoryQuery::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind(), ItemKind::Image);
+        let info = listed[0].image.as_ref().expect("image info");
+        assert_eq!((info.width, info.height, info.bytes), (1, 1, TINY_PNG.len()));
+        assert!(info.thumbnail.is_some(), "a decodable PNG gets a thumbnail");
+        assert!(listed[0].flavors.png.is_none(), "list omits the PNG");
+
+        // The Images filter matches it; the Text filter doesn't.
+        let images = HistoryQuery { filter: HistoryFilter::Images, ..HistoryQuery::default() };
+        assert_eq!(history.list(&images).unwrap().len(), 1);
+        let text = HistoryQuery { filter: HistoryFilter::Text, ..HistoryQuery::default() };
+        assert!(history.list(&text).unwrap().is_empty());
+
+        // get restores the exact PNG bytes.
+        let got = history.get(item.item_id).unwrap().unwrap();
+        assert_eq!(got.flavors.png.as_ref().map(|png| png.0.as_slice()), Some(TINY_PNG));
+        assert_eq!(got.content_hash, item.content_hash);
+        assert!(got.image.is_some(), "the image info travels with the item");
+
+        // The PNG is sealed in its own column: none of it is on disk in the clear.
+        drop(history);
+        let bytes = std::fs::read(dir.path().join("pasta.db")).unwrap();
+        assert!(!bytes.windows(TINY_PNG.len()).any(|window| window == TINY_PNG), "PNG on disk");
+        if let Some(thumbnail) = info.thumbnail.as_ref() {
+            assert!(
+                !bytes.windows(thumbnail.0.len()).any(|window| window == thumbnail.0.as_slice()),
+                "thumbnail on disk"
+            );
+        }
     }
 
     #[test]
@@ -443,6 +565,7 @@ mod tests {
             created_at: UnixMillis(2),
             expires_at: Some(UnixMillis(5_000)),
             received: true,
+            image: None,
             origin_device: DeviceId::random(),
             ..item("same text", 2)
         };

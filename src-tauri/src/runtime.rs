@@ -14,7 +14,7 @@ use pasta_core::engine::EngineEvent;
 use pasta_core::expiry::Ledger;
 use pasta_core::history::History;
 use pasta_core::remote::DeviceSettings;
-use pasta_crypto::vault::{self, Vault};
+use pasta_crypto::vault::Vault;
 use pasta_crypto::{ChainKeys, DeviceKey};
 use pasta_net::discovery::TailscaleDiscovery;
 use pasta_net::network::{NetEvent, NetStatus, Network, NetworkOptions, PeerSnapshot, Timing};
@@ -68,7 +68,7 @@ pub struct Runtime {
     /// macOS: Pasta's own clipboard history, in the encrypted store (#37).
     pub(crate) history: Option<HistoryStore>,
     /// Elsewhere: the latest received items for the tray flyout (#42), sealed in memory (#24).
-    pub(crate) recent: Mutex<History<vault::Sealed>>,
+    pub(crate) recent: Mutex<History<crate::clip_history::RecentItem>>,
     pub(crate) vault: Vault,
     /// Received items and their expiry deadlines (#33), persisted.
     pub(crate) ledger: Mutex<Ledger>,
@@ -422,6 +422,7 @@ pub(crate) fn adapter_options(config: &Config) -> AdapterOptions {
         excluded_apps: config.privacy.excluded_apps.iter().map(|app| app.id.to_lowercase()).collect(),
         add_to_history: config.add_to_history,
         icloud_bridge: config.icloud_bridge,
+        images: config.sync_images,
     }
 }
 

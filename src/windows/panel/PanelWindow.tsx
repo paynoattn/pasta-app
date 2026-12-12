@@ -20,6 +20,7 @@ const FILTERS: { value: HistoryFilterView; label: string }[] = [
   { value: "text", label: "Text" },
   { value: "links", label: "Links" },
   { value: "code", label: "Code" },
+  { value: "images", label: "Images" },
   { value: "from_other_devices", label: "From other devices" },
 ];
 
@@ -249,7 +250,7 @@ function Card({
         <CardBody item={item} />
       </div>
       <div className="card__footer">
-        <span>{item.kind === "link" ? "Link" : formatBytes(item.bytes)}</span>
+        <span>{footerLabel(item)}</span>
         <span>
           {item.originDevice ?? "This Mac"}
           {item.expiresAt !== null && <> · {countdown(item.expiresAt, now)}</>}
@@ -259,8 +260,27 @@ function Card({
   );
 }
 
-/** The preview: a link card, a monospace block, sanitised rich text or plain text (#40). */
+/** What the card footer says about the item: its kind, size or dimensions. */
+function footerLabel(item: HistoryItemView): string {
+  if (item.kind === "link") return "Link";
+  if (item.image) return `${item.image.width} × ${item.image.height} · ${formatBytes(item.bytes)}`;
+  return formatBytes(item.bytes);
+}
+
+/** The preview: an image, a link card, a monospace block, sanitised rich text or plain text (#40, #61). */
 function CardBody({ item }: { item: HistoryItemView }) {
+  if (item.image) {
+    return item.image.thumbnail ? (
+      <img
+        className="card__image"
+        src={item.image.thumbnail}
+        alt="Copied image"
+        draggable={false}
+      />
+    ) : (
+      <div className="card__image card__image--none">Image</div>
+    );
+  }
   if (item.kind === "link") {
     const title = linkTitle(item.html);
     return (

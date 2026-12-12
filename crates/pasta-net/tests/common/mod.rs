@@ -156,6 +156,8 @@ pub struct PeerBuilder {
     timing: Timing,
     peer_settings: BTreeMap<DeviceId, DeviceSettings>,
     device_settings: Option<DeviceSettings>,
+    /// Whether this peer's clipboard can take images (#61).
+    images: bool,
 }
 
 impl PeerBuilder {
@@ -169,6 +171,7 @@ impl PeerBuilder {
             timing: fast_timing(),
             peer_settings: BTreeMap::new(),
             device_settings: None,
+            images: true,
         }
     }
 
@@ -201,6 +204,21 @@ impl PeerBuilder {
         self
     }
 
+    /// Images bigger than this are neither sent to this peer nor accepted by it (#61).
+    pub fn max_image_bytes(mut self, bytes: usize) -> Self {
+        self.settings.max_image_bytes = bytes;
+        self
+    }
+
+    /// This peer's clipboard can't take images (#61): it never announces the
+    /// capability, and peers send it their items without images. Must be set
+    /// before [`PeerBuilder::start`]: the network announces what the adapter
+    /// supports once, at start.
+    pub fn without_images(mut self) -> Self {
+        self.images = false;
+        self
+    }
+
     pub fn known(mut self, id: DeviceId, node_id: &str) -> Self {
         let peer =
             KnownPeer { name: "old".into(), os: "test".into(), node_id: node_id.into(), last_seen: Default::default() };
@@ -224,6 +242,9 @@ impl PeerBuilder {
         let key = identity(device.id);
         let chain = setup_for(&self.chain, device.id, &self.name);
         let clipboard = FakeClipboard::new();
+        if !self.images {
+            clipboard.without_images();
+        }
         let discovery = StaticDiscovery::new(vec![SocketAddr::new(LOOPBACK, 0)], Vec::new());
         let verifier = StaticVerifier::new()
             .with(LOOPBACK, NodeIdentity { node_id: LOOPBACK_NODE.into(), name: "loopback".into() });

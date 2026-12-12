@@ -9,7 +9,11 @@ export type SettingsView = { deviceId: string, deviceName: string | null, thisDe
 /**
  * The expiry choices in seconds; `null` is "Never".
  */
-ttlChoices: Array<number | null>, addToHistory: boolean, skipSensitive: boolean, excludedApps: Array<ExcludedAppView>, 
+ttlChoices: Array<number | null>, addToHistory: boolean, 
+/**
+ * Send and apply copied images (#61).
+ */
+syncImages: boolean, maxImageBytes: number, skipSensitive: boolean, excludedApps: Array<ExcludedAppView>, 
 /**
  * The built-in password managers that are always skipped while `skipSensitive` is on.
  */

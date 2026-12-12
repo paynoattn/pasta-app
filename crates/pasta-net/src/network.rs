@@ -39,7 +39,10 @@ use pasta_core::config::{KnownPeer, Settings};
 use pasta_core::device::SyncMode;
 use pasta_core::device::{DeviceId, DeviceInfo, UnixMillis};
 use pasta_core::engine::Outbound;
-use pasta_core::protocol::{Ack, Auth, Clip, DecodeError, Envelope, Hello, Inner, Message, Ping, Pong, Role};
+use pasta_core::protocol::{
+    Ack, Auth, Clip, DecodeError, Envelope, Hello, IMAGE_CAPABILITY, Inner, Limits, Message, Ping, Pong, Reassembler,
+    Role, split_clip,
+};
 use pasta_core::remote::{ConfigUpdate, DeviceSettings, SettingsVersion};
 use pasta_crypto::DeviceKey;
 use pasta_crypto::membership::Root;
@@ -177,6 +180,8 @@ type Senders = Arc<RwLock<HashMap<DeviceId, mpsc::Sender<Envelope>>>>;
 type PeerSettings = Arc<RwLock<HashMap<DeviceId, DeviceSettings>>>;
 /// Peers that announced their settings on their current connection.
 type Announced = Arc<RwLock<HashSet<DeviceId>>>;
+/// Connected peers whose `hello` listed [`IMAGE_CAPABILITY`] (#61).
+type ImagePeers = Arc<RwLock<HashSet<DeviceId>>>;
 
 /// Handle to the connection manager. Cheap to clone.
 #[derive(Clone)]
@@ -186,6 +191,7 @@ pub struct Network {
     senders: Senders,
     peer_settings: PeerSettings,
     announced: Announced,
+    image_peers: ImagePeers,
     refresh: Arc<Notify>,
     peers: watch::Receiver<Vec<PeerSnapshot>>,
     status: watch::Receiver<NetStatus>,
@@ -193,9 +199,11 @@ pub struct Network {
 }
 
 impl Network {
-    /// Starts the manager on the current Tokio runtime.
+    /// Starts the manager on the current Tokio runtime. `accepts_images`: this
+    /// device can put images on its clipboard, so peers may send them (#61).
     pub fn start(
         options: NetworkOptions,
+        accepts_images: bool,
         discovery: Arc<dyn Discovery>,
         verifier: Arc<dyn Verifier>,
     ) -> (Self, mpsc::UnboundedReceiver<NetEvent>) {
@@ -208,6 +216,7 @@ impl Network {
         let senders = Senders::default();
         let peer_settings: PeerSettings = Arc::new(RwLock::new(options.peer_settings.into_iter().collect()));
         let announced = Announced::default();
+        let image_peers = ImagePeers::default();
         let refresh = Arc::new(Notify::new());
         let me = options.device.id;
         let trust = Arc::new(Trust::new(me, options.device_key, options.chain));
@@ -215,6 +224,7 @@ impl Network {
         let ctx = Arc::new(Ctx {
             me,
             device: options.device,
+            capabilities: if accepts_images { vec![IMAGE_CAPABILITY.to_owned()] } else { Vec::new() },
             trust: Arc::clone(&trust),
             settings: options.settings,
             verifier,
@@ -240,6 +250,7 @@ impl Network {
             senders: Arc::clone(&senders),
             peer_settings: Arc::clone(&peer_settings),
             announced: Arc::clone(&announced),
+            image_peers: Arc::clone(&image_peers),
             own_settings: None,
             status_tx,
             peers_tx,
@@ -254,6 +265,7 @@ impl Network {
             senders,
             peer_settings,
             announced,
+            image_peers,
             refresh,
             peers: peers_rx,
             status: status_rx,
@@ -392,10 +404,16 @@ impl Outbound for Network {
             tracing::debug!(item = %clip.item_id, "not an approved member of a chain; item stays here");
             return 0;
         }
-        let Some(envelope) = self.trust.seal(&Inner::Clip(clip.clone())) else { return 0 };
+        // Sealed on first use: what each peer gets depends on whether it takes images (#61).
+        let mut whole: Option<Vec<Envelope>> = None;
+        let mut parts: Option<Vec<Envelope>> = None;
+        let mut text_only: Option<Vec<Envelope>> = None;
+        let has_image = clip.flavors.png.is_some();
+        let seal = |inner: &Inner| self.trust.seal(inner).into_iter().collect::<Vec<_>>();
         let senders = self.senders.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let peer_settings = self.peer_settings.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let announced = self.announced.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let image_peers = self.image_peers.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = UnixMillis::now();
         senders
             .iter()
@@ -408,11 +426,30 @@ impl Outbound for Network {
                 !announced.contains(device)
                     || peer_settings.get(device).is_none_or(|settings| settings.effective_mode(now).receives())
             })
-            .filter(|(device, tx)| match tx.try_send(envelope.clone()) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!(peer = %device, item = %clip.item_id, error = %err, "dropped item for a slow peer");
-                    false
+            .filter(|(device, tx)| {
+                let batch = if !has_image {
+                    whole.get_or_insert_with(|| seal(&Inner::Clip(clip.clone())))
+                } else if image_peers.contains(device) {
+                    parts.get_or_insert_with(|| split_clip(clip).into_iter().flat_map(|part| seal(&Inner::ClipPart(part))).collect())
+                } else {
+                    // Older builds and clipboards without images get the text, if there is any.
+                    text_only.get_or_insert_with(|| clip.without_image().map(|text| seal(&Inner::Clip(text))).unwrap_or_default())
+                };
+                if batch.is_empty() {
+                    tracing::debug!(peer = %device, item = %clip.item_id, "peer doesn't take images; nothing to send");
+                    return false;
+                }
+                // All parts of an item go, or none: a half-sent item only times out on the other
+                // side. The slots are reserved first, so no other send can take one midway.
+                match tx.try_reserve_many(batch.len()) {
+                    Ok(permits) => {
+                        permits.zip(batch.iter()).for_each(|(permit, envelope)| permit.send(envelope.clone()));
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(peer = %device, item = %clip.item_id, parts = batch.len(), error = %err, "dropped item for a slow peer");
+                        false
+                    }
                 }
             })
             .count()
@@ -423,6 +460,8 @@ impl Outbound for Network {
 struct Ctx {
     me: DeviceId,
     device: DeviceInfo,
+    /// What this build announces in its `hello`.
+    capabilities: Vec<String>,
     trust: Arc<Trust>,
     settings: watch::Receiver<Settings>,
     verifier: Arc<dyn Verifier>,
@@ -434,6 +473,17 @@ struct Ctx {
 impl Ctx {
     fn max_item_bytes(&self) -> usize {
         self.settings.borrow().max_item_bytes
+    }
+
+    fn limits(&self) -> Limits {
+        self.settings.borrow().limits()
+    }
+
+    /// A fresh `hello` with this build's capabilities.
+    fn hello(&self) -> Hello {
+        let mut hello = self.trust.hello(&self.device);
+        hello.capabilities = self.capabilities.clone();
+        hello
     }
 
     fn reject(&self, addr: SocketAddr, reason: String) {
@@ -554,6 +604,7 @@ struct Actor {
     senders: Senders,
     peer_settings: PeerSettings,
     announced: Announced,
+    image_peers: ImagePeers,
     /// This device's own settings, as last announced.
     own_settings: Option<DeviceSettings>,
     status_tx: watch::Sender<NetStatus>,
@@ -820,7 +871,7 @@ impl Actor {
         }
         // Inbound connections still owe the signed `hello_ack` and wait for `auth`.
         let ack = dialed.is_none().then(|| {
-            let mut ours = self.ctx.trust.hello(&self.ctx.device);
+            let mut ours = self.ctx.hello();
             ours.signature = Some(self.ctx.trust.sign_handshake(Role::Listener, &hello, &ours));
             Box::new(PendingAck { theirs: hello.clone(), ours })
         });
@@ -874,6 +925,7 @@ impl Actor {
         let now = UnixMillis::now();
         peer.last_seen = now;
         let (name, os) = (peer.hello.name.clone(), peer.hello.os.clone());
+        let takes_images = peer.hello.capabilities.iter().any(|cap| cap == IMAGE_CAPABILITY);
         tracing::info!(
             peer = %device_id,
             %name,
@@ -885,6 +937,13 @@ impl Actor {
         if let Some(tx) = peer.tx.take() {
             self.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(device_id, tx);
         }
+        let mut image_peers = self.image_peers.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if takes_images {
+            image_peers.insert(device_id);
+        } else {
+            image_peers.remove(&device_id);
+        }
+        drop(image_peers);
         let _ = self.ctx.events.send(NetEvent::Connected { device_id, name, os });
         self.bind_members(Some(device_id));
         // Members compare notes; a removed device learns (once) that it was removed.
@@ -1162,6 +1221,7 @@ impl Actor {
             }
             self.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
             self.announced.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
+            self.image_peers.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
         }
     }
 
@@ -1183,6 +1243,7 @@ impl Actor {
         let Some(peer) = self.conns.remove(&device_id) else { return };
         self.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
         self.announced.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
+        self.image_peers.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&device_id);
         // Redial soon, not instantly: the peer may be restarting.
         let next_at = Some(Instant::now() + jitter(self.ctx.timing.retry_base));
         for node_id in [Some(&peer.identity.node_id), peer.dialed.as_ref()].into_iter().flatten() {
@@ -1384,7 +1445,7 @@ async fn dial_inner(ctx: &Ctx, candidate: Candidate) -> Result<Handshaken, Strin
     };
     let max = ctx.max_item_bytes();
     let mut ws = transport::connect(addr, max, ctx.timing.handshake).await.map_err(|err| err.to_string())?;
-    let ours = ctx.trust.hello(&ctx.device);
+    let ours = ctx.hello();
     transport::send(&mut ws, &Envelope::new(ctx.me, Message::Hello(ours.clone())))
         .await
         .map_err(|err| err.to_string())?;
@@ -1528,6 +1589,7 @@ async fn drive(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = Instant::now();
     let mut pings: VecDeque<(Uuid, Instant)> = VecDeque::new();
+    let mut parts = Reassembler::default();
 
     loop {
         tokio::select! {
@@ -1553,7 +1615,7 @@ async fn drive(
                     }
                     Ok(Some(received)) => match &received.message {
                         Message::Encrypted(_) => {
-                            if let Some(ack) = on_encrypted(ctx, peer, link.conn_id, &received) {
+                            if let Some(ack) = on_encrypted(ctx, peer, link.conn_id, &received, &mut parts) {
                                 send!(envelope(Message::Ack(ack)));
                             }
                         }
@@ -1597,6 +1659,7 @@ async fn drive(
                 }
             },
             _ = heartbeat.tick() => {
+                parts.expire(Instant::now().into_std());
                 if last_rx.elapsed() > ctx.timing.dead_after {
                     let _ = tokio::time::timeout(send_timeout, sink.send(transport::close_frame(close::TIMED_OUT, "timed out"))).await;
                     return "heartbeat timed out".to_owned();
@@ -1613,7 +1676,7 @@ async fn drive(
 }
 
 /// Decrypts and routes one `encrypted` message. Returns the ack to send, if any.
-fn on_encrypted(ctx: &Ctx, peer: DeviceId, conn_id: u64, received: &Envelope) -> Option<Ack> {
+fn on_encrypted(ctx: &Ctx, peer: DeviceId, conn_id: u64, received: &Envelope, parts: &mut Reassembler) -> Option<Ack> {
     let inner = match ctx.trust.open(received) {
         Ok(inner) => inner,
         Err(err) => {
@@ -1621,10 +1684,36 @@ fn on_encrypted(ctx: &Ctx, peer: DeviceId, conn_id: u64, received: &Envelope) ->
             return None;
         }
     };
-    if let Err(err) = inner.validate(peer, ctx.max_item_bytes()) {
+    let limits = ctx.limits();
+    if let Err(err) = inner.validate(peer, &limits) {
         tracing::warn!(%peer, msg = %received.msg_id, kind = inner.kind(), error = %err, "dropped an invalid message");
         return None;
     }
+    let ack = Some(Ack { msg_id: received.msg_id });
+    let inner = match inner {
+        Inner::ClipPart(part) => {
+            if !ctx.trust.trusts(peer) {
+                tracing::debug!(%peer, "ignoring part of an item from a device that isn't an approved member");
+                return None;
+            }
+            match parts.add(&part, &limits, Instant::now().into_std()) {
+                Ok(None) => return ack,
+                Ok(Some(clip)) => {
+                    let inner = Inner::Clip(clip);
+                    if let Err(err) = inner.validate(peer, &limits) {
+                        tracing::warn!(%peer, msg = %received.msg_id, error = %err, "dropped an invalid item");
+                        return ack;
+                    }
+                    inner
+                }
+                Err(err) => {
+                    tracing::warn!(%peer, msg = %received.msg_id, error = %err, "dropped part of an item");
+                    return ack;
+                }
+            }
+        }
+        other => other,
+    };
     match inner {
         Inner::Clip(clip) => {
             if !ctx.trust.trusts(peer) {
@@ -1659,6 +1748,7 @@ fn on_encrypted(ctx: &Ctx, peer: DeviceId, conn_id: u64, received: &Envelope) ->
             }
             let _ = ctx.events.send(NetEvent::ConfigUpdate { from: peer, update });
         }
+        Inner::ClipPart(_) => {} // put back together above
     }
-    Some(Ack { msg_id: received.msg_id })
+    ack
 }

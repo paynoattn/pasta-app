@@ -358,7 +358,7 @@ fn read_flavors(conn: &Connection, offer: &ExtDataControlOfferV1, mimes: &[Strin
         .find(|mime| has(mime))
         .and_then(|mime| read_mime(conn, offer, mime))
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    Some(Flavors { plain, html: html.filter(|html| !html.is_empty()), rtf })
+    Some(Flavors { plain, html: html.filter(|html| !html.is_empty()), rtf, png: None })
 }
 
 /// Text in UTF-8, or UTF-16 with a byte-order mark (Firefox's `text/html`).
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn sources_offer_text_marker_and_hint() {
         let rich = SourceData {
-            flavors: Some(Flavors { plain: "a".into(), html: Some("<b>a</b>".into()), rtf: None }),
+            flavors: Some(Flavors { plain: "a".into(), html: Some("<b>a</b>".into()), rtf: None, png: None }),
             hint: false,
         };
         let offered = rich.mimes();
@@ -586,7 +586,7 @@ mod tests {
     #[test]
     fn sources_with_rtf_offer_and_serve_it() {
         let rich = SourceData {
-            flavors: Some(Flavors { plain: "b".into(), html: None, rtf: Some("{\\rtf1 b}".into()) }),
+            flavors: Some(Flavors { plain: "b".into(), html: None, rtf: Some("{\\rtf1 b}".into()), png: None }),
             hint: true,
         };
         let offered = rich.mimes();

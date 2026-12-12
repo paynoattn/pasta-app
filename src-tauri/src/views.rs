@@ -178,6 +178,10 @@ pub struct SettingsView {
     #[ts(type = "Array<number | null>")]
     pub ttl_choices: Vec<Option<u64>>,
     pub add_to_history: bool,
+    /// Send and apply copied images (#61).
+    pub sync_images: bool,
+    #[ts(type = "number")]
+    pub max_image_bytes: usize,
     pub skip_sensitive: bool,
     pub excluded_apps: Vec<ExcludedAppView>,
     /// The built-in password managers that are always skipped while `skipSensitive` is on.
@@ -202,6 +206,8 @@ impl SettingsView {
             this_device: DeviceSettingsView::new(&config.device_settings()),
             ttl_choices: TTL_CHOICES.to_vec(),
             add_to_history: config.add_to_history,
+            sync_images: config.sync_images,
+            max_image_bytes: config.max_image_bytes,
             skip_sensitive: config.privacy.skip_sensitive,
             excluded_apps: config.privacy.excluded_apps.iter().map(ExcludedAppView::from).collect(),
             builtin_excluded: builtin.iter().map(|id| (*id).to_owned()).collect(),
@@ -213,7 +219,7 @@ impl SettingsView {
     }
 }
 
-/// `text`, `link` or `code` (#40).
+/// `text`, `link`, `code` (#40) or `image` (#61).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -221,6 +227,7 @@ pub enum ItemKindView {
     Text,
     Link,
     Code,
+    Image,
 }
 
 impl From<pasta_core::clip::ItemKind> for ItemKindView {
@@ -229,6 +236,7 @@ impl From<pasta_core::clip::ItemKind> for ItemKindView {
             pasta_core::clip::ItemKind::Text => Self::Text,
             pasta_core::clip::ItemKind::Link => Self::Link,
             pasta_core::clip::ItemKind::Code => Self::Code,
+            pasta_core::clip::ItemKind::Image => Self::Image,
         }
     }
 }
@@ -243,6 +251,7 @@ pub enum HistoryFilterView {
     Text,
     Links,
     Code,
+    Images,
     FromOtherDevices,
 }
 
@@ -253,6 +262,7 @@ impl From<HistoryFilterView> for pasta_store::HistoryFilter {
             HistoryFilterView::Text => Self::Text,
             HistoryFilterView::Links => Self::Links,
             HistoryFilterView::Code => Self::Code,
+            HistoryFilterView::Images => Self::Images,
             HistoryFilterView::FromOtherDevices => Self::FromOtherDevices,
         }
     }
@@ -274,6 +284,8 @@ pub struct HistoryItemView {
     pub truncated: bool,
     #[ts(type = "number")]
     pub bytes: usize,
+    /// Set for image items (#61).
+    pub image: Option<ImageView>,
     pub source_app: Option<String>,
     pub source_app_id: Option<String>,
     /// The device it was copied on, by name. `null` for this device.
@@ -283,6 +295,18 @@ pub struct HistoryItemView {
     pub created_at: u64,
     #[ts(type = "number | null")]
     pub expires_at: Option<u64>,
+}
+
+/// An image item's size and thumbnail (#61).
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ImageView {
+    pub width: u32,
+    pub height: u32,
+    /// A `data:image/png` URL at most 256 pixels on its longest side; `null`
+    /// when the image was too big to decode.
+    pub thumbnail: Option<String>,
 }
 
 /// Longest preview sent to the UI, in bytes.

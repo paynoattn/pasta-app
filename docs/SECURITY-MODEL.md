@@ -8,14 +8,14 @@ before the repo goes public.
 
 ## Assets
 
-| Asset                    | Where it lives                                                                                      |
-| ------------------------ | --------------------------------------------------------------------------------------------------- |
-| Clipboard text           | The OS clipboard and its history; in flight between devices; briefly in Pasta's memory; Mac history |
-| Chain secret (the words) | OS keychain entry; shown once on screen when creating or adding a device                            |
-| Device signing key       | OS keychain entry; a locked memory page while Pasta runs                                            |
-| Database key             | OS keychain entry; a locked memory page while Pasta runs                                            |
-| Settings, peers, members | `pasta.db`, every value sealed with the database key                                                |
-| Metadata                 | Device names, OS versions, device ids, Tailscale node ids: handshake, logs, `pasta.db`              |
+| Asset                               | Where it lives                                                                                      |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Clipboard content (text and images) | The OS clipboard and its history; in flight between devices; briefly in Pasta's memory; Mac history |
+| Chain secret (the words)            | OS keychain entry; shown once on screen when creating or adding a device                            |
+| Device signing key                  | OS keychain entry; a locked memory page while Pasta runs                                            |
+| Database key                        | OS keychain entry; a locked memory page while Pasta runs                                            |
+| Settings, peers, members            | `pasta.db`, every value sealed with the database key                                                |
+| Metadata                            | Device names, OS versions, device ids, Tailscale node ids: handshake, logs, `pasta.db`              |
 
 ## Adversaries
 
@@ -37,8 +37,8 @@ before the repo goes public.
 | 2. Words, no approval        | Knowing the words makes a device _pending_, nothing more: members send it nothing, take nothing from it and store nothing about it until a member approves it on screen, comparing its name, Tailscale device and 64-bit key fingerprint. The joining device takes the first approval it gets (ADR 0010; see the limit below). Decline refuses it until restart. |
 | 3. Network attacker          | Items and member lists are XChaCha20-Poly1305 under the chain key, bound to the envelope header; tampering is detected, replays outside 5 minutes or seen before are dropped. The handshake is signed by both device keys over both nonces, so it can't be replayed or answered by an impostor.                                                                  |
 | 4. Compromised / lost device | Remove it from any other member: everyone stops sending to it and ignores it; it is told and forgets the chain. Approvals and removals it signs afterwards don't count. A device can only use the key it was approved with, from the node it was approved on.                                                                                                    |
-| 5. Local malware             | Keys only in the OS keychain and in locked, wiped pages. Clipboard text wiped from Pasta's memory when dropped; the Mac history sealed in memory (Windows: `CryptProtectMemory`). No core dumps; on Linux not traceable by same-user processes. Windows crash reports leave out the heap.                                                                        |
-| 6. Disk access               | `pasta.db` values are encrypted; its key is in the OS keychain, which is itself encrypted with the user's login. Logs hold ids, sizes and keyed hashes, never text.                                                                                                                                                                                              |
+| 5. Local malware             | Keys only in the OS keychain and in locked, wiped pages. Clipboard text and images wiped from Pasta's memory when dropped; the Mac history sealed in memory (Windows: `CryptProtectMemory`). No core dumps; on Linux not traceable by same-user processes. Windows crash reports leave out the heap.                                                             |
+| 6. Disk access               | `pasta.db` values are encrypted; its key is in the OS keychain, which is itself encrypted with the user's login. Logs hold ids, sizes and keyed hashes, never content.                                                                                                                                                                                           |
 
 ## Known limits
 

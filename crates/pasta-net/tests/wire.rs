@@ -97,12 +97,14 @@ async fn a_capture_of_the_connection_shows_no_clipboard_text() {
         plain: format!("{CANARY} from a"),
         html: Some(format!("<p>{CANARY} from a</p>")),
         rtf: Some(format!("{{\\rtf1 {CANARY} from a}}")),
+        png: None,
     });
     assert_eq!(b.wait_writes(1).await, [format!("{CANARY} from a")]);
     b.clipboard.copy_flavors(Flavors {
         plain: format!("{CANARY} from b"),
         html: Some(format!("<p>{CANARY} from b</p>")),
         rtf: None,
+        png: None,
     });
     assert_eq!(a.wait_writes(1).await, [format!("{CANARY} from b")]);
     settle().await;

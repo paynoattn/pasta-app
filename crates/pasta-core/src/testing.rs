@@ -30,6 +30,7 @@ struct Inner {
     options: Option<AdapterOptions>,
     quiet_writes: bool,
     fail_writes: bool,
+    no_images: bool,
 }
 
 impl FakeClipboard {
@@ -44,6 +45,12 @@ impl FakeClipboard {
 
     pub fn fail_writes(&self, fail: bool) {
         self.lock().fail_writes = fail;
+    }
+
+    /// Act like a clipboard that can't take images (#61). Set before the node starts:
+    /// the network announces what the adapter supports once, at start.
+    pub fn without_images(&self) {
+        self.lock().no_images = true;
     }
 
     /// Simulates the user copying `text`.
@@ -141,5 +148,9 @@ impl ClipboardAdapter for FakeClipboard {
 
     fn configure(&self, options: &AdapterOptions) {
         self.lock().options = Some(options.clone());
+    }
+
+    fn supports_images(&self) -> bool {
+        !self.lock().no_images
     }
 }

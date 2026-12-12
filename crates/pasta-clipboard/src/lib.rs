@@ -15,6 +15,8 @@ use pasta_core::clipboard::{ClipboardAdapter, ClipboardError};
 
 #[cfg(any(windows, test))]
 mod cf_html;
+#[cfg(windows)]
+mod dib;
 #[cfg(target_os = "linux")]
 pub mod kde;
 #[cfg(target_os = "macos")]

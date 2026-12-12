@@ -16,6 +16,12 @@
 //! can ignore instead of dropping the connection.
 //!
 //! Errors never quote the input, since a `clip` body is clipboard text.
+//!
+//! Items with an image (#61) travel as a run of `clip_part` messages, each
+//! sealed on its own, and only to peers whose `hello` lists
+//! [`IMAGE_CAPABILITY`]. See [`split_clip`] and [`Reassembler`] (ADR 0018).
+
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,6 +31,7 @@ use uuid::Uuid;
 use crate::chain::MemberList;
 use crate::clip::{ContentHash, Flavors, SourceApp};
 use crate::device::{DeviceId, DeviceInfo, UnixMillis};
+use crate::image::png_dimensions;
 use crate::remote::{ConfigUpdate, DeviceSettings};
 use crate::wire::{Blob, Key32, Nonce24, Sig64};
 
@@ -33,8 +40,56 @@ use crate::wire::{Blob, Key32, Nonce24, Sig64};
 /// v1 was M1's plaintext protocol; v2 (M2) adds the sync chain and E2E encryption.
 pub const PROTOCOL_VERSION: u16 = 2;
 
-/// Default limit for one clipboard item, all flavors together.
+/// Default limit for one clipboard item's text, all text flavors together.
 pub const DEFAULT_MAX_ITEM_BYTES: usize = 1024 * 1024;
+
+/// Default limit for one clipboard item's image (#61), as PNG.
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// The `hello` capability of builds that can put images on their clipboard (#61).
+/// Items with an image are only sent to peers that announce it.
+pub const IMAGE_CAPABILITY: &str = "image";
+
+/// Most bytes one `clip_part` carries. Its frame stays under
+/// [`MIN_FRAME_BYTES`], the smallest frame limit, and sends within the
+/// connection's send timeout on a slow relay.
+pub const PART_BYTES: usize = 192 * 1024;
+
+/// A transfer whose next part doesn't arrive within this is dropped.
+pub const PART_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Transfers one connection may have in progress at once.
+pub const MAX_TRANSFERS: usize = 2;
+
+/// Size limits for received and sent items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Text flavors together.
+    pub max_item_bytes: usize,
+    /// The PNG.
+    pub max_image_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_item_bytes: DEFAULT_MAX_ITEM_BYTES, max_image_bytes: DEFAULT_MAX_IMAGE_BYTES }
+    }
+}
+
+impl Limits {
+    /// Longest serialised [`Clip`] a run of parts may add up to: the text as
+    /// a frame would carry it, plus the image in base64, plus room for the rest.
+    pub fn max_assembled_bytes(&self) -> usize {
+        frame_bytes_for_text(self.max_item_bytes)
+            .saturating_add(self.max_image_bytes.div_ceil(3).saturating_mul(4))
+            .saturating_add(64 * 1024)
+    }
+
+    /// Most parts one transfer may have.
+    pub fn max_parts(&self) -> u32 {
+        u32::try_from(self.max_assembled_bytes().div_ceil(PART_BYTES)).unwrap_or(u32::MAX)
+    }
+}
 
 /// Envelope types reserved for later milestones; this build rejects them as
 /// unknown. None at the moment: remote config (#31), once reserved here,
@@ -43,10 +98,19 @@ pub const RESERVED_TYPES: &[&str] = &[];
 
 /// Upper bound for one encoded frame given the item limit: JSON escaping can
 /// grow text up to six times (`\u0000`) and base64 of the ciphertext adds a
-/// third on top, plus room for the envelope.
+/// third on top, plus room for the envelope. Never less than [`MIN_FRAME_BYTES`],
+/// so a full `clip_part` fits however small the text limit is (#61).
 pub fn max_frame_bytes(max_item_bytes: usize) -> usize {
+    frame_bytes_for_text(max_item_bytes).max(MIN_FRAME_BYTES)
+}
+
+fn frame_bytes_for_text(max_item_bytes: usize) -> usize {
     max_item_bytes.saturating_mul(8).saturating_add(64 * 1024)
 }
+
+/// The smallest frame limit: a sealed [`PART_BYTES`] part is base64 twice (in
+/// the part, then the ciphertext), about 342 KiB with its envelope.
+pub const MIN_FRAME_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope {
@@ -101,6 +165,8 @@ pub enum Inner {
     Settings(DeviceSettings),
     /// A member changing the receiving device's mode and expiry (#31).
     ConfigUpdate(ConfigUpdate),
+    /// One piece of a [`Clip`] too big for one message: an item with an image (#61).
+    ClipPart(ClipPart),
 }
 
 impl Inner {
@@ -110,18 +176,20 @@ impl Inner {
             Self::Members(_) => "members",
             Self::Settings(_) => "settings",
             Self::ConfigUpdate(_) => "config_update",
+            Self::ClipPart(_) => "clip_part",
         }
     }
 
-    /// Checks a decrypted message against its envelope's sender and the size limit.
-    pub fn validate(&self, from_device: DeviceId, max_item_bytes: usize) -> Result<(), DecodeError> {
+    /// Checks a decrypted message against its envelope's sender and the size limits.
+    pub fn validate(&self, from_device: DeviceId, limits: &Limits) -> Result<(), DecodeError> {
         match self {
             Self::Clip(clip) => {
                 if clip.origin_device != from_device {
                     return Err(DecodeError::Invalid("clip origin_device differs from the sender"));
                 }
-                clip.validate(max_item_bytes)
+                clip.validate(limits)
             }
+            Self::ClipPart(part) => part.validate(limits),
             Self::Members(list) => {
                 if list.within_limits() {
                     Ok(())
@@ -173,7 +241,7 @@ pub struct Hello {
     pub os_version: String,
     pub app_version: String,
     pub protocol_version: u16,
-    /// Optional features this build supports; none yet.
+    /// Optional features this build supports, e.g. [`IMAGE_CAPABILITY`].
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// The device's Ed25519 public key (#22).
@@ -253,19 +321,161 @@ pub struct Clip {
 }
 
 impl Clip {
-    /// Checks a received item against the size limit and its own hash.
-    pub fn validate(&self, max_item_bytes: usize) -> Result<(), DecodeError> {
-        let bytes = self.flavors.byte_len();
-        if bytes > max_item_bytes {
-            return Err(DecodeError::TooLarge { bytes, limit: max_item_bytes });
+    /// Checks a received item against the size limits and its own hash.
+    pub fn validate(&self, limits: &Limits) -> Result<(), DecodeError> {
+        let bytes = self.flavors.text_len();
+        if bytes > limits.max_item_bytes {
+            return Err(DecodeError::TooLarge { bytes, limit: limits.max_item_bytes });
         }
-        if self.flavors.plain.is_empty() {
-            return Err(DecodeError::Invalid("clip has no text/plain"));
+        let bytes = self.flavors.image_len();
+        if bytes > limits.max_image_bytes {
+            return Err(DecodeError::TooLarge { bytes, limit: limits.max_image_bytes });
+        }
+        if self.flavors.is_empty() {
+            return Err(DecodeError::Invalid("clip has no text/plain and no image"));
+        }
+        if self.flavors.png.as_ref().is_some_and(|png| png_dimensions(&png.0).is_none()) {
+            return Err(DecodeError::Invalid("clip image is not a PNG"));
         }
         if self.flavors.content_hash() != self.content_hash {
-            return Err(DecodeError::Invalid("clip content_hash does not match its text"));
+            return Err(DecodeError::Invalid("clip content_hash does not match its content"));
         }
         Ok(())
+    }
+
+    /// The same item without its image, for peers that can't take one. `None`
+    /// if nothing is left. The hash is the text's, so the receiver's echo
+    /// check matches what lands on its clipboard.
+    pub fn without_image(&self) -> Option<Self> {
+        let mut flavors = self.flavors.clone();
+        flavors.drop_image();
+        (!flavors.is_empty()).then(|| Self { content_hash: flavors.content_hash(), flavors, ..self.clone() })
+    }
+}
+
+/// One piece of a serialised [`Clip`]. A transfer's parts are sent in order
+/// on one connection; WebSocket keeps them in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipPart {
+    /// The same for every part of one item; not the item id, which stays sealed until the end.
+    pub transfer_id: Uuid,
+    /// 0-based.
+    pub index: u32,
+    pub count: u32,
+    pub data: Blob,
+}
+
+impl ClipPart {
+    fn validate(&self, limits: &Limits) -> Result<(), DecodeError> {
+        if self.count == 0 || self.index >= self.count {
+            return Err(DecodeError::Invalid("clip_part index out of range"));
+        }
+        if self.count > limits.max_parts() {
+            return Err(DecodeError::Invalid("clip_part count over the size limit"));
+        }
+        if self.data.0.is_empty() || self.data.0.len() > PART_BYTES {
+            return Err(DecodeError::Invalid("clip_part data has the wrong size"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ClipPart {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.data.0);
+    }
+}
+
+/// Splits `clip` into parts of at most [`PART_BYTES`].
+pub fn split_clip(clip: &Clip) -> Vec<ClipPart> {
+    let mut json = zeroize::Zeroizing::new(Vec::with_capacity(clip.flavors.byte_len().saturating_mul(2) + 4096));
+    // Serialising plain data into a Vec can't fail.
+    let _ = serde_json::to_writer(&mut *json, clip);
+    let transfer_id = Uuid::new_v4();
+    let count = u32::try_from(json.len().div_ceil(PART_BYTES)).unwrap_or(u32::MAX);
+    json.chunks(PART_BYTES)
+        .zip(0..)
+        .map(|(chunk, index)| ClipPart { transfer_id, index, count, data: Blob(chunk.to_vec()) })
+        .collect()
+}
+
+/// Puts parts back together, for one connection. Parts of a transfer must
+/// arrive in order; anything else drops the transfer. At most
+/// [`MAX_TRANSFERS`] run at once (a new one pushes out the oldest), each
+/// within [`Limits::max_assembled_bytes`] and [`PART_TIMEOUT`] per part.
+#[derive(Debug, Default)]
+pub struct Reassembler {
+    transfers: Vec<Transfer>,
+}
+
+struct Transfer {
+    id: Uuid,
+    count: u32,
+    next: u32,
+    data: zeroize::Zeroizing<Vec<u8>>,
+    last_part: Instant,
+}
+
+impl std::fmt::Debug for Transfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transfer").field("id", &self.id).field("next", &self.next).field("count", &self.count).finish()
+    }
+}
+
+impl Reassembler {
+    /// Adds a validated part. Returns the item once its last part is in; it
+    /// still needs [`Inner::validate`] like any other clip.
+    pub fn add(&mut self, part: &ClipPart, limits: &Limits, now: Instant) -> Result<Option<Clip>, DecodeError> {
+        self.expire(now);
+        let position = self.transfers.iter().position(|transfer| transfer.id == part.transfer_id);
+        let position = match position {
+            Some(position) => position,
+            None if part.index == 0 => {
+                if self.transfers.len() >= MAX_TRANSFERS {
+                    self.transfers.remove(0);
+                }
+                self.transfers.push(Transfer {
+                    id: part.transfer_id,
+                    count: part.count,
+                    next: 0,
+                    data: zeroize::Zeroizing::new(Vec::new()),
+                    last_part: now,
+                });
+                self.transfers.len() - 1
+            }
+            None => return Err(DecodeError::Invalid("clip_part for a transfer that never started")),
+        };
+        let transfer = &mut self.transfers[position];
+        if part.count != transfer.count || part.index != transfer.next {
+            self.transfers.remove(position);
+            return Err(DecodeError::Invalid("clip_part out of order"));
+        }
+        let limit = limits.max_assembled_bytes();
+        let bytes = transfer.data.len().saturating_add(part.data.0.len());
+        if bytes > limit {
+            self.transfers.remove(position);
+            return Err(DecodeError::TooLarge { bytes, limit });
+        }
+        transfer.data.extend_from_slice(&part.data.0);
+        transfer.next += 1;
+        transfer.last_part = now;
+        if transfer.next < transfer.count {
+            return Ok(None);
+        }
+        let transfer = self.transfers.remove(position);
+        serde_json::from_slice(&transfer.data).map(Some).map_err(DecodeError::Malformed)
+    }
+
+    /// Drops transfers whose next part is over [`PART_TIMEOUT`] late. Called
+    /// on every part and on the connection's heartbeat, so an abandoned
+    /// transfer doesn't hold its buffer until another part arrives.
+    pub fn expire(&mut self, now: Instant) {
+        self.transfers.retain(|transfer| now.saturating_duration_since(transfer.last_part) < PART_TIMEOUT);
+    }
+
+    /// Transfers in progress.
+    pub fn pending(&self) -> usize {
+        self.transfers.len()
     }
 }
 
@@ -342,8 +552,8 @@ impl Envelope {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Parses and validates one frame. `max_item_bytes` bounds both the frame
-    /// and any `clip` it carries.
+    /// Parses and validates one frame. `max_item_bytes` bounds the frame;
+    /// [`Inner::validate`] bounds what it carries.
     pub fn decode(frame: &str, max_item_bytes: usize) -> Result<Self, DecodeError> {
         let limit = max_frame_bytes(max_item_bytes);
         if frame.len() > limit {
@@ -426,7 +636,7 @@ mod tests {
     }
 
     fn clip(from: DeviceId, text: &str) -> Clip {
-        let flavors = Flavors { plain: text.into(), html: Some(format!("<b>{text}</b>")), rtf: None };
+        let flavors = Flavors { plain: text.into(), html: Some(format!("<b>{text}</b>")), rtf: None, png: None };
         Clip {
             item_id: Uuid::new_v4(),
             origin_device: from,
@@ -487,15 +697,195 @@ mod tests {
         assert_eq!(value["body"]["flavors"]["text/plain"], "hi");
         assert!(value["body"]["flavors"].get("text/rtf").is_none(), "absent flavors are omitted");
         assert_eq!(serde_json::from_value::<Inner>(value).unwrap(), inner);
-        inner.validate(me.id, DEFAULT_MAX_ITEM_BYTES).unwrap();
+        inner.validate(me.id, &Limits::default()).unwrap();
 
         let mut tampered = clip(me.id, "hello");
         tampered.flavors.plain = "goodbye".into();
-        assert!(matches!(Inner::Clip(tampered).validate(me.id, DEFAULT_MAX_ITEM_BYTES), Err(DecodeError::Invalid(_))));
+        assert!(matches!(Inner::Clip(tampered).validate(me.id, &Limits::default()), Err(DecodeError::Invalid(_))));
         let relayed = Inner::Clip(clip(DeviceId::random(), "hello"));
-        assert!(matches!(relayed.validate(me.id, DEFAULT_MAX_ITEM_BYTES), Err(DecodeError::Invalid(_))));
+        assert!(matches!(relayed.validate(me.id, &Limits::default()), Err(DecodeError::Invalid(_))));
         let big = Inner::Clip(clip(me.id, &"x".repeat(2000)));
-        assert!(matches!(big.validate(me.id, 1000), Err(DecodeError::TooLarge { .. })));
+        let small = Limits { max_item_bytes: 1000, ..Limits::default() };
+        assert!(matches!(big.validate(me.id, &small), Err(DecodeError::TooLarge { .. })));
+    }
+
+    fn image_clip(from: DeviceId, png: Vec<u8>) -> Clip {
+        let flavors = Flavors::image(png);
+        Clip {
+            item_id: Uuid::new_v4(),
+            origin_device: from,
+            origin_app: None,
+            created_at: UnixMillis(1_730_000_000_000),
+            content_hash: flavors.content_hash(),
+            flavors,
+        }
+    }
+
+    /// A PNG header for `width` × `height` padded with junk to `len` bytes:
+    /// enough for everything but a thumbnail.
+    fn fake_png(len: usize) -> Vec<u8> {
+        let mut png = crate::image::PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.resize(len.max(png.len()), 0x5a);
+        png
+    }
+
+    #[test]
+    fn image_clips_have_their_own_limit_and_must_be_png() {
+        let me = device();
+        let limits = Limits { max_item_bytes: 100, max_image_bytes: 1000 };
+        let ok = Inner::Clip(image_clip(me.id, fake_png(1000)));
+        ok.validate(me.id, &limits).unwrap();
+        let value = serde_json::to_value(&ok).unwrap();
+        assert!(value["body"]["flavors"]["image/png"].is_string());
+        assert_eq!(value["body"]["flavors"]["text/plain"], "");
+
+        let big = Inner::Clip(image_clip(me.id, fake_png(1001)));
+        assert!(matches!(big.validate(me.id, &limits), Err(DecodeError::TooLarge { bytes: 1001, limit: 1000 })));
+
+        let not_png = Inner::Clip(image_clip(me.id, b"GIF89a, not a png".to_vec()));
+        assert!(matches!(not_png.validate(me.id, &limits), Err(DecodeError::Invalid(_))));
+
+        let mut swapped = image_clip(me.id, fake_png(64));
+        swapped.flavors.png = Some(crate::wire::Blob(fake_png(65)));
+        assert!(matches!(Inner::Clip(swapped).validate(me.id, &limits), Err(DecodeError::Invalid(_))));
+
+        let mut empty = image_clip(me.id, fake_png(64));
+        empty.flavors.drop_image();
+        empty.content_hash = empty.flavors.content_hash();
+        assert!(matches!(Inner::Clip(empty).validate(me.id, &limits), Err(DecodeError::Invalid(_))));
+    }
+
+    #[test]
+    fn without_image_keeps_the_text_and_rehashes_it() {
+        let me = device();
+        let mut captioned = image_clip(me.id, fake_png(64));
+        captioned.flavors.plain = "caption".into();
+        let text = captioned.without_image().unwrap();
+        assert_eq!(text.item_id, captioned.item_id);
+        assert!(text.flavors.png.is_none());
+        assert_eq!(text.content_hash, Flavors::plain("caption").content_hash());
+        Inner::Clip(text).validate(me.id, &Limits::default()).unwrap();
+        assert!(image_clip(me.id, fake_png(64)).without_image().is_none());
+    }
+
+    #[test]
+    fn parts_round_trip_through_the_reassembler() {
+        let me = device();
+        let limits = Limits::default();
+        let clip = image_clip(me.id, fake_png(PART_BYTES * 3));
+        let parts = split_clip(&clip);
+        assert!(parts.len() >= 4, "{} parts", parts.len());
+        let now = Instant::now();
+        let mut reassembler = Reassembler::default();
+        for (n, part) in parts.iter().enumerate() {
+            let inner = Inner::ClipPart(part.clone());
+            inner.validate(me.id, &limits).unwrap();
+            let value = serde_json::to_value(&inner).unwrap();
+            assert_eq!(value["type"], "clip_part");
+            assert_eq!(part.count as usize, parts.len());
+            assert!(part.data.0.len() <= PART_BYTES);
+            let done = reassembler.add(part, &limits, now).unwrap();
+            assert_eq!(done.is_some(), n + 1 == parts.len());
+            if let Some(done) = done {
+                assert_eq!(done, clip);
+                Inner::Clip(done).validate(me.id, &limits).unwrap();
+            }
+        }
+        assert_eq!(reassembler.pending(), 0);
+
+        // A small item is still one part.
+        let one = split_clip(&clip_without_image(me.id));
+        assert_eq!(one.len(), 1);
+        assert!(reassembler.add(&one[0], &limits, now).unwrap().is_some());
+    }
+
+    fn clip_without_image(from: DeviceId) -> Clip {
+        clip(from, "hello")
+    }
+
+    #[test]
+    fn reassembler_drops_bad_transfers() {
+        let me = device();
+        let limits = Limits::default();
+        let now = Instant::now();
+        let parts = split_clip(&image_clip(me.id, fake_png(PART_BYTES * 2)));
+        assert!(parts.len() >= 3);
+
+        // Out of order: the transfer goes, and its later parts are refused.
+        let mut r = Reassembler::default();
+        assert!(r.add(&parts[0], &limits, now).unwrap().is_none());
+        assert!(matches!(r.add(&parts[2], &limits, now), Err(DecodeError::Invalid(_))));
+        assert_eq!(r.pending(), 0);
+        assert!(matches!(r.add(&parts[1], &limits, now), Err(DecodeError::Invalid(_))));
+
+        // A part that changes the count.
+        let mut r = Reassembler::default();
+        r.add(&parts[0], &limits, now).unwrap();
+        let mut lying = parts[1].clone();
+        lying.count += 1;
+        assert!(r.add(&lying, &limits, now).is_err());
+
+        // Stale transfers time out.
+        let mut r = Reassembler::default();
+        r.add(&parts[0], &limits, now).unwrap();
+        assert!(r.add(&parts[1], &limits, now + PART_TIMEOUT).is_err(), "timed out, so this part has no transfer");
+        // ...and without another part arriving.
+        let mut r = Reassembler::default();
+        r.add(&parts[0], &limits, now).unwrap();
+        r.expire(now + PART_TIMEOUT / 2);
+        assert_eq!(r.pending(), 1);
+        r.expire(now + PART_TIMEOUT);
+        assert_eq!(r.pending(), 0);
+
+        // No more than MAX_TRANSFERS at once: the oldest goes.
+        let mut r = Reassembler::default();
+        let others: Vec<Vec<ClipPart>> =
+            (0..MAX_TRANSFERS).map(|_| split_clip(&image_clip(me.id, fake_png(PART_BYTES * 2)))).collect();
+        r.add(&parts[0], &limits, now).unwrap();
+        for other in &others {
+            r.add(&other[0], &limits, now).unwrap();
+        }
+        assert_eq!(r.pending(), MAX_TRANSFERS);
+        assert!(r.add(&parts[1], &limits, now).is_err(), "the first transfer was pushed out");
+
+        // A transfer can't grow past what the limits allow.
+        let tiny = Limits { max_item_bytes: 16, max_image_bytes: 16 };
+        let mut r = Reassembler::default();
+        let mut result = Ok(None);
+        for part in &parts {
+            result = r.add(part, &tiny, now);
+            if result.is_err() {
+                break;
+            }
+        }
+        assert!(matches!(result, Err(DecodeError::TooLarge { .. })));
+    }
+
+    #[test]
+    fn part_validation_checks_indexes_sizes_and_counts() {
+        let me = device();
+        let limits = Limits::default();
+        let part = |index, count, len| {
+            Inner::ClipPart(ClipPart {
+                transfer_id: Uuid::new_v4(),
+                index,
+                count,
+                data: crate::wire::Blob(vec![1; len]),
+            })
+        };
+        assert!(part(0, 1, 1).validate(me.id, &limits).is_ok());
+        assert!(part(1, 1, 1).validate(me.id, &limits).is_err(), "index past the end");
+        assert!(part(0, 0, 1).validate(me.id, &limits).is_err(), "no parts");
+        assert!(part(0, 2, 0).validate(me.id, &limits).is_err(), "empty");
+        assert!(part(0, 2, PART_BYTES + 1).validate(me.id, &limits).is_err(), "too big");
+        assert!(part(0, limits.max_parts(), PART_BYTES).validate(me.id, &limits).is_ok());
+        assert!(part(0, limits.max_parts() + 1, PART_BYTES).validate(me.id, &limits).is_err(), "too many");
+        // Default limits: a 10 MiB image plus 1 MiB of text fits.
+        assert!(limits.max_assembled_bytes() > DEFAULT_MAX_IMAGE_BYTES / 3 * 4 + DEFAULT_MAX_ITEM_BYTES * 6);
     }
 
     #[test]
@@ -690,13 +1080,13 @@ mod tests {
 
         // The issuer (version.by) must be the sender; updates are never relayed.
         let relayed = Inner::ConfigUpdate(update(DeviceId::random(), None));
-        assert!(matches!(relayed.validate(issuer, DEFAULT_MAX_ITEM_BYTES), Err(DecodeError::Invalid(_))));
-        assert!(Inner::ConfigUpdate(update(issuer, None)).validate(issuer, DEFAULT_MAX_ITEM_BYTES).is_ok());
+        assert!(matches!(relayed.validate(issuer, &Limits::default()), Err(DecodeError::Invalid(_))));
+        assert!(Inner::ConfigUpdate(update(issuer, None)).validate(issuer, &Limits::default()).is_ok());
 
         // Bad TTLs are rejected wherever they came from.
         for ttl_secs in [Some(0), Some(crate::remote::MAX_TTL_SECS + 1)] {
             let bad = Inner::ConfigUpdate(update(issuer, ttl_secs));
-            assert!(bad.validate(issuer, DEFAULT_MAX_ITEM_BYTES).is_err(), "{ttl_secs:?}");
+            assert!(bad.validate(issuer, &Limits::default()).is_err(), "{ttl_secs:?}");
         }
 
         // Settings carry the same TTL rule.
@@ -706,9 +1096,9 @@ mod tests {
             paused_until: None,
             version: crate::remote::SettingsVersion::initial(issuer),
         };
-        assert!(Inner::Settings(bad_settings).validate(issuer, DEFAULT_MAX_ITEM_BYTES).is_err());
+        assert!(Inner::Settings(bad_settings).validate(issuer, &Limits::default()).is_err());
         bad_settings.ttl_secs = Some(300);
-        assert!(Inner::Settings(bad_settings).validate(issuer, DEFAULT_MAX_ITEM_BYTES).is_ok());
+        assert!(Inner::Settings(bad_settings).validate(issuer, &Limits::default()).is_ok());
     }
 
     #[test]
@@ -732,7 +1122,7 @@ mod tests {
             revoked_by: from,
             signature: Bytes([0; 64]),
         };
-        let check = |list: MemberList| Inner::Members(list).validate(from, DEFAULT_MAX_ITEM_BYTES);
+        let check = |list: MemberList| Inner::Members(list).validate(from, &Limits::default());
 
         let records = |n: usize| vec![record("cachy-desktop"); n];
         assert!(check(MemberList { records: records(MAX_EVENTS), revocations: Vec::new() }).is_ok());

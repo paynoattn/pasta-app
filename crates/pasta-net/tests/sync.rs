@@ -27,7 +27,12 @@ async fn copies_reach_the_other_peer() {
     a.wait_connected(1).await;
     b.wait_connected(1).await;
 
-    a.clipboard.copy_flavors(Flavors { plain: "hello".into(), html: Some("<b>hello</b>".into()), rtf: None });
+    a.clipboard.copy_flavors(Flavors {
+        plain: "hello".into(),
+        html: Some("<b>hello</b>".into()),
+        rtf: None,
+        png: None,
+    });
     let writes = within(async {
         loop {
             if let Some(flavors) = b.clipboard.writes().pop() {

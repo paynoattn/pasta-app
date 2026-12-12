@@ -162,6 +162,25 @@
   overflow: hidden;
 }
 
+.card--image .card__body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  background: var(--surface-2);
+}
+
+.card__image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+.card__image--none {
+  color: var(--text-2);
+}
+
 .card--code .card__body {
   background: var(--surface-2);
 }

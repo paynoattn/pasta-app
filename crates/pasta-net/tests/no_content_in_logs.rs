@@ -54,6 +54,7 @@ async fn clipboard_text_never_appears_in_logs() {
         plain: format!("{SECRET} plain"),
         html: Some(format!("<p>{SECRET}</p>")),
         rtf: Some(format!("{{\\rtf1 {SECRET}}}")),
+        png: None,
     });
     b.wait_writes(1).await;
     // Echo of the received item, a duplicate copy, and one too big for B.
@@ -143,4 +144,61 @@ async fn refused_content_never_appears_in_logs() {
     assert!(logged("this device was removed from the chain", None), "no line for the removal:\n{logs}");
     assert!(logged("item stays here", None), "no line for the removed device's copy:\n{logs}");
     assert!(!logs.contains(SECRET), "clipboard text leaked into the logs:\n{logs}");
+}
+
+/// #61: image bytes never reach the logs either, whether the image is sent in
+/// parts, applied, or refused for being over the receiver's limit. The PNG is
+/// padded with a canary, checked raw, as a `Debug` byte list and in base64.
+#[tokio::test(flavor = "current_thread")]
+async fn image_bytes_never_appear_in_logs() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    const CANARY: &[u8] = b"s3cr3t-image-canary-";
+
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let a = Peer::start("a").await;
+    let b = PeerBuilder::new("b").max_image_bytes(300 * 1024).start().await;
+    mesh(&[&a, &b]).await;
+    a.wait_connected(1).await;
+    b.wait_connected(1).await;
+
+    let png = |len: usize| {
+        let mut png = pasta_core::image::PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&48u32.to_be_bytes());
+        while png.len() < len {
+            png.extend_from_slice(CANARY);
+        }
+        png
+    };
+    // One that fits B's limit (several parts), then one that doesn't.
+    a.clipboard.copy_flavors(Flavors::image(png(250 * 1024)));
+    b.wait_writes(1).await;
+    a.clipboard.copy_flavors(Flavors::image(png(400 * 1024)));
+    settle().await;
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("sent local copy"), "logging wasn't captured:\n{logs}");
+    let raw = String::from_utf8_lossy(CANARY);
+    assert!(!logs.contains(raw.trim_end_matches('-')), "image bytes leaked into the logs:\n{logs}");
+    let listed = format!("{:?}", &CANARY[..8]);
+    assert!(!logs.contains(listed.trim_matches(['[', ']'])), "image bytes leaked as a list:\n{logs}");
+    // Base64 of the canary repeated, at each of the three byte alignments.
+    let repeated = CANARY.repeat(4);
+    for shift in 0..3 {
+        let encoded = STANDARD.encode(&repeated[shift..]);
+        let probe = &encoded[8..32];
+        assert!(!logs.contains(probe), "image bytes leaked as base64:\n{logs}");
+    }
 }

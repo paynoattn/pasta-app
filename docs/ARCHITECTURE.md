@@ -17,7 +17,8 @@ Roadmap: issue #65 · Decisions: [`docs/adr/`](adr/README.md)
 
 | In                                            | Later                                    |
 | --------------------------------------------- | ---------------------------------------- |
-| Text: plain plus HTML / RTF flavors           | Images (#61)                             |
+| Text: plain plus HTML / RTF flavors           | Images on macOS and KDE (#61)            |
+| Images (PNG) on Windows (#61, ADR 0018)       |                                          |
 | Live sync between online devices              | Offline catch-up (#62)                   |
 | macOS, Windows, KDE Plasma (CachyOS)          | GNOME (#60), mobile (#63)                |
 | Mac panel: search, rich text, source-app icon | Pinboards, quick paste, Quick Look (#64) |
@@ -131,7 +132,7 @@ associated data, over an inner message:
     "origin_app": { "name": "Safari", "id": "com.apple.Safari" },
     "created_at": 1730000000000,
     "flavors": { "text/plain": "…", "text/html": "…" },
-    "content_hash": "<sha-256 of the plain text, hex>"
+    "content_hash": "<sha-256 of the plain text, or of the PNG (ADR 0018), hex>"
   }
 }
 ```
@@ -141,12 +142,13 @@ associated data, over an inner message:
 | `hello`     | device id, name, OS, versions, capabilities, device key, nonce, chain proof | by the dialer, first                       |
 | `hello_ack` | same as `hello`, plus the listener's signature over both hellos             | by the listener, once accepted             |
 | `auth`      | the dialer's signature over both hellos                                     | by the dialer, completing the handshake    |
-| `encrypted` | sealed inner `clip`, `members`, `settings` or `config_update` (see below)   | items on every local copy; lists on change |
+| `encrypted` | sealed inner `clip`, `clip_part`, `members`, `settings` or `config_update`  | items on every local copy; lists on change |
 | `ack`       | `msg_id` of the `encrypted` message                                         | on accepting one                           |
 | `ping`      | empty                                                                       | every 10 s                                 |
 | `pong`      | `ping_id`                                                                   | in reply; gives the latency                |
 
-Inside `encrypted`: `clip` (one copied item), `members` (the signed member list),
+Inside `encrypted`: `clip` (one copied item), `clip_part` (one piece of an item with an
+image, [ADR 0018](adr/0018-image-sync.md)), `members` (the signed member list),
 `settings` (the sender's own mode, expiry and pause, on connect and on change) and
 `config_update` (a member changing the receiver's mode and expiry, signed with its device
 key; [ADR 0012](adr/0012-remote-device-settings.md)).
@@ -154,9 +156,11 @@ key; [ADR 0012](adr/0012-remote-device-settings.md)).
 - **Versioning:** `v` is the major version. A peer with another one is refused with
   close code 4001; unknown message types within v2 are ignored. A plaintext `clip` (v1)
   is dropped.
-- **Limits:** 1 MiB per item by default (`max_item_bytes` in the config). Too-big items
-  lose RTF, then HTML, before they're refused. Receivers check size and `content_hash`
-  after decrypting.
+- **Limits:** 1 MiB of text per item by default (`max_item_bytes` in the config). Too-big
+  items lose RTF, then HTML, before they're refused. Images (`image/png`) have their own
+  limit, 10 MiB by default (`max_image_bytes`), travel as `clip_part`s of at most 192 KiB,
+  and go only to peers whose `hello` lists the `image` capability; others get the text
+  alone (ADR 0018). Receivers check sizes and `content_hash` after decrypting.
 - **Close codes:** 4001 version, 4002 refused (not a tailnet node, or a device id seen on
   another node), 4003 duplicate connection, 4004 protocol error, 4005 heartbeat timeout,
   4006 not in this sync chain, 4007 not trusted (bad signature, wrong key, declined).

@@ -33,6 +33,9 @@ const MIGRATIONS: &[&str] = &[
         value BLOB NOT NULL
      ) STRICT;
      CREATE INDEX history_by_time ON history (created_at DESC);",
+    // 3: images (#61). The PNG is sealed on its own (nonce, then ciphertext) so listing
+    // the history decrypts only the small part of each row. See `crate::history`.
+    "ALTER TABLE history ADD COLUMN image BLOB;",
 ];
 
 const CHECK_ROW: &str = "check";
@@ -186,7 +189,7 @@ mod tests {
         let canary = "s3cr3t-clipboard-canary";
         {
             let db = Database::open(&path, key()).unwrap();
-            assert_eq!(db.schema_version().unwrap(), 2);
+            assert_eq!(db.schema_version().unwrap(), 3);
             db.put("config", &serde_json::json!({ "name": canary })).unwrap();
             assert_eq!(db.get::<serde_json::Value>("missing").unwrap(), None);
         }

@@ -3,4 +3,4 @@
 /**
  * The filter chips of the panel (#38).
  */
-export type HistoryFilterView = "all" | "text" | "links" | "code" | "from_other_devices";
+export type HistoryFilterView = "all" | "text" | "links" | "code" | "images" | "from_other_devices";

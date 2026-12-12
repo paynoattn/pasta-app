@@ -154,7 +154,16 @@ function RecentItem({
   return (
     <li>
       <button type="button" className="tray__item" onClick={onCopy} title="Copy again">
-        <span className="tray__item-text">{item.preview.split("\n")[0]}</span>
+        {item.image ? (
+          <span className="tray__item-image">
+            {item.image.thumbnail && <img src={item.image.thumbnail} alt="" />}
+            <span>
+              Image · {item.image.width} × {item.image.height}
+            </span>
+          </span>
+        ) : (
+          <span className="tray__item-text">{item.preview.split("\n")[0]}</span>
+        )}
         <span className="tray__item-meta muted">
           {from} ·{" "}
           {item.expiresAt !== null ? countdown(item.expiresAt, now) : timeAgo(item.createdAt, now)}

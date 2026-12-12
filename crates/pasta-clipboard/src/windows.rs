@@ -1,6 +1,10 @@
 //! Windows adapter: watch with `WM_CLIPBOARDUPDATE` (#12), write into Win+V
 //! history with WinRT (#14). See ADR 0004.
 //!
+//! Images (#61, ADR 0018): a copy without text is read as an image, from the
+//! registered `PNG` format if the app offered one, otherwise from `CF_DIB`
+//! converted to PNG. Images are written as a WinRT bitmap plus `PNG`.
+//!
 //! Everything runs on one STA thread that owns a message-only window. WinRT's
 //! `Clipboard` must be used from an STA, and the clipboard owner window it
 //! creates must keep pumping messages, or other apps that empty the
@@ -23,6 +27,7 @@ use windows::ApplicationModel::DataTransfer::{
     Clipboard, ClipboardContentOptions, ClipboardHistoryItem, ClipboardHistoryItemsResultStatus, DataPackage,
     HtmlFormatHelper, StandardDataFormats,
 };
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
@@ -30,7 +35,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -55,6 +60,8 @@ const CLIPBRD_E_CANT_OPEN: i32 = 0x800401D0_u32 as i32;
 const JOB_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to look for a written item in Win+V history (it appears after ~240 ms).
 const HISTORY_LOOKUP: Duration = Duration::from_millis(1500);
+/// Image data bigger than this isn't read at all: an uncompressed 8K screen is about 130 MiB.
+const MAX_IMAGE_READ: usize = 256 * 1024 * 1024;
 
 type Sink = Arc<dyn Fn(LocalCopy) + Send + Sync>;
 type Options = Arc<RwLock<AdapterOptions>>;
@@ -152,6 +159,10 @@ impl ClipboardAdapter for WindowsClipboard {
     fn status(&self) -> ClipboardStatus {
         self.request(|reply| Job::Status { reply }).unwrap_or_default()
     }
+
+    fn supports_images(&self) -> bool {
+        true
+    }
 }
 
 fn hwnd(raw: isize) -> HWND {
@@ -161,6 +172,8 @@ fn hwnd(raw: isize) -> HWND {
 /// Clipboard formats registered by name.
 struct Formats {
     html: u32,
+    /// `PNG`, offered by browsers, Office and the Snipping Tool.
+    png: u32,
     exclude: u32,
     can_include_in_history: u32,
     can_upload_to_cloud: u32,
@@ -174,6 +187,7 @@ impl Formats {
         };
         Self {
             html: register(w!("HTML Format")),
+            png: register(w!("PNG")),
             exclude: register(w!("ExcludeClipboardContentFromMonitorProcessing")),
             can_include_in_history: register(w!("CanIncludeInClipboardHistory")),
             can_upload_to_cloud: register(w!("CanUploadToCloudClipboard")),
@@ -354,7 +368,7 @@ fn on_clipboard_update(state: &mut ThreadState) {
             return;
         }
     }
-    match read_clipboard(state, options.skip_sensitive) {
+    match read_clipboard(state, &options) {
         Ok(Some(flavors)) => sink(LocalCopy { flavors, source_app: source }),
         Ok(None) => {}
         Err(err) => tracing::warn!(error = %err, "couldn't read the clipboard"),
@@ -415,9 +429,11 @@ fn process_source_app(pid: u32) -> Option<SourceApp> {
     }
 }
 
-/// Reads text, HTML and RTF unless the item is marked sensitive. `Ok(None)`
-/// for items that are sensitive or have no text.
-fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Flavors>, ClipboardError> {
+/// Reads text, HTML and RTF unless the item is marked sensitive; a copy
+/// without text is read as an image. `Ok(None)` for items that are sensitive
+/// or have neither.
+fn read_clipboard(state: &ThreadState, options: &AdapterOptions) -> Result<Option<Flavors>, ClipboardError> {
+    let skip_sensitive = options.skip_sensitive;
     open_clipboard(state.hwnd)?;
     let result = (|| {
         let formats = &state.formats;
@@ -441,9 +457,11 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
                 return Ok(None);
             }
         }
-        let Some(plain) = read_bytes(u32::from(CF_UNICODETEXT.0)).map(|bytes| utf16_text(&bytes)) else {
-            return Ok(None);
-        };
+        let plain = read_bytes(u32::from(CF_UNICODETEXT.0)).map(|bytes| utf16_text(&bytes)).unwrap_or_default();
+        if plain.is_empty() {
+            // Office and others also offer pictures of copied text; only a copy without text is an image.
+            return Ok(if options.images { read_image(formats.png, available).map(Flavors::image) } else { None });
+        }
         let html =
             if available(formats.html) { read_bytes(formats.html).and_then(|b| cf_html::parse(&b)) } else { None };
         // SAFETY: `w!("Rich Text Format")` is a valid null-terminated UTF-16 literal.
@@ -454,11 +472,33 @@ fn read_clipboard(state: &ThreadState, skip_sensitive: bool) -> Result<Option<Fl
         } else {
             None
         };
-        Ok((!plain.is_empty()).then_some(Flavors { plain, html, rtf }))
+        Ok(Some(Flavors { plain, html, rtf, png: None }))
     })();
     // SAFETY: Paired with `open_clipboard(state.hwnd)?` above.
     let _ = unsafe { CloseClipboard() };
     result
+}
+
+/// The copied image as PNG: the app's own PNG if it offered one, else the
+/// DIB converted. Called while the clipboard is open.
+fn read_image(png_format: u32, available: impl Fn(u32) -> bool) -> Option<Vec<u8>> {
+    if available(png_format)
+        && let Some(png) = read_bytes_max(png_format, MAX_IMAGE_READ)
+        && pasta_core::image::png_dimensions(&png).is_some()
+    {
+        return Some(png);
+    }
+    let dib_format = u32::from(CF_DIB.0);
+    if !available(dib_format) {
+        return None;
+    }
+    let mut dib = read_bytes_max(dib_format, MAX_IMAGE_READ)?;
+    let png = crate::dib::to_png(&dib);
+    zeroize::Zeroize::zeroize(&mut dib);
+    if png.is_none() {
+        tracing::debug!("couldn't convert a copied bitmap to PNG");
+    }
+    png
 }
 
 /// The clipboard is a shared lock; another app may hold it for a moment.
@@ -475,6 +515,11 @@ fn open_clipboard(hwnd: HWND) -> Result<(), ClipboardError> {
 
 /// Copies one format's data while the clipboard is open.
 fn read_bytes(format: u32) -> Option<Vec<u8>> {
+    read_bytes_max(format, usize::MAX)
+}
+
+/// Like [`read_bytes`], for data no bigger than `max`.
+fn read_bytes_max(format: u32, max: usize) -> Option<Vec<u8>> {
     // SAFETY: Called only while the current thread holds the clipboard open via `open_clipboard`.
     // `GetClipboardData` returns a clipboard-owned `HGLOBAL` whose locked region has length
     // `GlobalSize(global)`; we check for null before creating the slice and unlock before returning.
@@ -482,6 +527,9 @@ fn read_bytes(format: u32) -> Option<Vec<u8>> {
         let handle: HANDLE = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
         let size = GlobalSize(global);
+        if size > max {
+            return None;
+        }
         let data = GlobalLock(global).cast::<u8>();
         if data.is_null() {
             return None;
@@ -563,7 +611,12 @@ fn write(
 ) -> Result<WriteReceipt, ClipboardError> {
     let concealed = kind == WriteKind::Concealed;
     let package = DataPackage::new().map_err(|err| os_error(&err))?;
-    package.SetText(&HSTRING::from(flavors.plain.as_str())).map_err(|err| os_error(&err))?;
+    if !flavors.plain.is_empty() || flavors.png.is_none() {
+        package.SetText(&HSTRING::from(flavors.plain.as_str())).map_err(|err| os_error(&err))?;
+    }
+    if let Some(png) = flavors.png.as_ref().filter(|_| !concealed) {
+        set_image(&package, &png.0).map_err(|err| os_error(&err))?;
+    }
     if let Some(html) = flavors.html.as_ref().filter(|_| !concealed) {
         // RTF isn't written: Win+V history drops it (ADR 0004).
         let wrapped =
@@ -581,10 +634,12 @@ fn write(
     retry(|| Clipboard::SetContentWithOptions(&package, &options))?;
     retry(Clipboard::Flush)?;
     // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is always safe to call.
-    let change_count = Some(i64::from(unsafe { GetClipboardSequenceNumber() }));
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let change_count = Some(i64::from(sequence));
 
     let history_id = if tracked {
-        let found = find_in_history(flavors.content_hash(), &before);
+        let wanted = if flavors.png.is_some() { Wanted::Image(sequence) } else { Wanted::Text(flavors.content_hash()) };
+        let found = find_in_history(&wanted, &before);
         if found.is_none() {
             tracing::debug!(item = %item_id, "written item not found in Win+V history");
         }
@@ -593,6 +648,31 @@ fn write(
         None
     };
     Ok(WriteReceipt { item_id, history_id, change_count })
+}
+
+/// Offers `png` as a bitmap (Windows makes `CF_DIB` from it, and Win+V
+/// shows it) and as `PNG` for apps that keep transparency.
+fn set_image(package: &DataPackage, png: &[u8]) -> windows::core::Result<()> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(png)?;
+    writer.StoreAsync()?.join()?;
+    writer.FlushAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    package.SetBitmap(&RandomAccessStreamReference::CreateFromStream(&stream)?)?;
+    package.SetData(&HSTRING::from("PNG"), &stream.CloneStream()?)?;
+    Ok(())
+}
+
+/// What a written item looks like in Win+V history.
+enum Wanted {
+    /// Text with this hash.
+    Text(ContentHash),
+    /// The newest bitmap, while the clipboard's sequence number is still this
+    /// one: Win+V re-encodes images, so their bytes can't be compared, and a
+    /// bitmap the user copies meanwhile must not be taken for Pasta's.
+    Image(u32),
 }
 
 fn history_items() -> Vec<ClipboardHistoryItem> {
@@ -610,26 +690,36 @@ fn history_ids() -> Vec<String> {
 }
 
 /// Id of the history entry Pasta's write created: the newest one whose text has
-/// `hash` and that wasn't there `before` (ADR 0004: track by id). Expiry deletes
-/// by this id, so an older entry with the same text must not be picked. If Win+V
-/// only moved an existing entry up, that entry is the one.
-fn find_in_history(hash: ContentHash, before: &[String]) -> Option<String> {
+/// the wanted hash (or that holds a bitmap, for images) and that wasn't there
+/// `before` (ADR 0004: track by id). Expiry deletes by this id, so an older
+/// entry with the same text must not be picked. If Win+V only moved an
+/// existing entry up, that entry is the one.
+fn find_in_history(wanted: &Wanted, before: &[String]) -> Option<String> {
     let started = Instant::now();
-    let text_format = StandardDataFormats::Text().ok()?;
+    let format = match wanted {
+        Wanted::Text(_) => StandardDataFormats::Text().ok()?,
+        Wanted::Image(_) => StandardDataFormats::Bitmap().ok()?,
+    };
     let mut existing = None;
     while started.elapsed() < HISTORY_LOOKUP {
+        if !wanted.still_current() {
+            return None;
+        }
         for (index, item) in history_items().into_iter().take(3).enumerate() {
             let Ok(content) = item.Content() else { continue };
-            if !content.Contains(&text_format).unwrap_or(false) {
+            if !content.Contains(&format).unwrap_or(false) {
                 continue;
             }
-            let Ok(text) = content.GetTextAsync().and_then(|operation| operation.join()) else { continue };
-            if Flavors::plain(text.to_string()).content_hash() != hash {
-                continue;
+            if let Wanted::Text(hash) = wanted {
+                let Ok(text) = content.GetTextAsync().and_then(|operation| operation.join()) else { continue };
+                if Flavors::plain(text.to_string()).content_hash() != *hash {
+                    continue;
+                }
             }
             let Some(id) = item.Id().ok().map(|id| id.to_string()) else { continue };
             if !before.contains(&id) {
-                return Some(id);
+                // Checked again: a copy made while the history was read may be this entry.
+                return wanted.still_current().then_some(id);
             }
             // Win+V may move an older entry with the same text to the top instead of
             // adding one: accept it only once it's on top and wasn't before.
@@ -639,7 +729,18 @@ fn find_in_history(hash: ContentHash, before: &[String]) -> Option<String> {
         }
         pump_for(Duration::from_millis(100));
     }
-    existing
+    existing.filter(|_| wanted.still_current())
+}
+
+impl Wanted {
+    /// False once something else was copied after an image write.
+    fn still_current(&self) -> bool {
+        match self {
+            Wanted::Text(_) => true,
+            // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is always safe to call.
+            Wanted::Image(sequence) => *sequence == unsafe { GetClipboardSequenceNumber() },
+        }
+    }
 }
 
 fn expire(receipt: &WriteReceipt) -> Result<(), ClipboardError> {

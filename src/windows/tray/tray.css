@@ -85,6 +85,20 @@
   text-overflow: ellipsis;
 }
 
+.tray__item-image {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tray__item-image img {
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  flex: none;
+}
+
 .tray__item-meta {
   font-size: var(--font-size-small);
 }

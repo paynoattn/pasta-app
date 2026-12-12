@@ -36,6 +36,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Reads a copied TIFF's header before AppKit decodes it (#61).
+image = { workspace = true, features = ["tiff"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData", "NSDate", "NSDictionary", "NSRunLoop", "NSValue", "NSURL", "NSGeometry"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
@@ -52,8 +54,8 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
-# The image probe makes a PNG to write (#61).
-image.workspace = true
+# The image probe makes a PNG to write; the TIFF check's tests make TIFFs (#61).
+image = { workspace = true, features = ["tiff"] }
 
 [lints]
 workspace = true

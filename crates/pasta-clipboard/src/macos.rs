@@ -9,8 +9,9 @@ use std::time::Duration;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString,
-    NSRunningApplication, NSWorkspace,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeHTML,
+    NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication,
+    NSWorkspace,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID};
@@ -86,6 +87,10 @@ impl ClipboardAdapter for MacClipboard {
         self.write_as(item_id, flavors, WriteKind::Concealed)
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn configure(&self, options: &AdapterOptions) {
         *self.options.write().unwrap_or_else(std::sync::PoisonError::into_inner) = options.clone();
     }
@@ -112,11 +117,22 @@ impl MacClipboard {
                 // Keeps the item off Universal Clipboard (#41): only this Mac sees it.
                 pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
             }
-            // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
-            let string_type = unsafe { NSPasteboardTypeString };
-            let ok = pasteboard.setString_forType(&NSString::from_str(&flavors.plain), string_type);
-            if !ok {
-                return Err(ClipboardError::Os("NSPasteboard refused the text".into()));
+            // An image-only item has no text to offer (#61).
+            if !flavors.plain.is_empty() || flavors.png.is_none() {
+                // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
+                let string_type = unsafe { NSPasteboardTypeString };
+                let ok = pasteboard.setString_forType(&NSString::from_str(&flavors.plain), string_type);
+                if !ok {
+                    return Err(ClipboardError::Os("NSPasteboard refused the text".into()));
+                }
+            }
+            if let Some(png) = flavors.png.as_ref().filter(|_| kind != WriteKind::Concealed) {
+                let data = NSData::with_bytes(&png.0);
+                // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit constant extern static.
+                let png_type = unsafe { NSPasteboardTypePNG };
+                if !pasteboard.setData_forType(Some(&data), png_type) {
+                    return Err(ClipboardError::Os("NSPasteboard refused the image".into()));
+                }
             }
             if let Some(html) = &flavors.html {
                 // SAFETY: `NSPasteboardTypeHTML` is an immutable AppKit constant extern static.
@@ -206,9 +222,12 @@ fn read(pasteboard: &NSPasteboard, options: &AdapterOptions) -> Option<LocalCopy
     }
     // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant extern static.
     let string_type = unsafe { NSPasteboardTypeString };
-    let plain = pasteboard.stringForType(string_type)?.to_string();
+    let plain = pasteboard.stringForType(string_type).map(|plain| plain.to_string()).unwrap_or_default();
     if plain.is_empty() {
-        return None;
+        // A copy is an image only when it has no text (ADR 0018): a file copied in
+        // Finder brings its icon as TIFF, but it's the name that counts.
+        let png = if options.images { read_image(pasteboard) } else { None }?;
+        return Some(LocalCopy { flavors: Flavors::image(png), source_app });
     }
     // SAFETY: `NSPasteboardTypeHTML` is an immutable AppKit constant extern static.
     let html_type = unsafe { NSPasteboardTypeHTML };
@@ -217,6 +236,30 @@ fn read(pasteboard: &NSPasteboard, options: &AdapterOptions) -> Option<LocalCopy
     let rtf_type = unsafe { NSPasteboardTypeRTF };
     let rtf = pasteboard.dataForType(rtf_type).map(|data| String::from_utf8_lossy(&data.to_vec()).into_owned());
     Some(LocalCopy { flavors: Flavors { plain, html, rtf, png: None }, source_app })
+}
+
+/// The copied image as PNG: `public.png` as it is, else `public.tiff` (what
+/// Preview, Safari and most Cocoa apps put up) converted by AppKit (#61).
+fn read_image(pasteboard: &NSPasteboard) -> Option<Vec<u8>> {
+    // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit constant extern static.
+    let png_type = unsafe { NSPasteboardTypePNG };
+    if let Some(png) = pasteboard.dataForType(png_type).map(|data| data.to_vec())
+        && png.starts_with(&pasta_core::image::PNG_SIGNATURE)
+    {
+        return Some(png);
+    }
+    // SAFETY: `NSPasteboardTypeTIFF` is an immutable AppKit constant extern static.
+    let tiff_type = unsafe { NSPasteboardTypeTIFF };
+    let tiff = pasteboard.dataForType(tiff_type)?;
+    // AppKit decodes as soon as it's handed the data, so the size is checked from the header first.
+    if !crate::tiff::within_limits(&tiff.to_vec()) {
+        tracing::debug!(bytes = tiff.len(), "skipped a TIFF over the decode limits, or one that doesn't read");
+        return None;
+    }
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    // SAFETY: an empty dictionary is a valid `properties` argument: no PNG options.
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    Some(png.to_vec())
 }
 
 /// The app in front when the copy was seen. Also used by the panel (#39).

@@ -84,3 +84,19 @@ of items.
 - All parts are sealed when the item is sent, so every part must arrive within the 5-minute
   replay window. A 10 MiB image needs roughly 0.7 Mbit/s to make it. On a slower link the late
   parts are dropped as stale and the item isn't applied: nothing breaks, it just doesn't arrive.
+
+## Update 2026-12-12: macOS and KDE
+
+The second change adds the macOS and KDE adapters. Their builds announce `image`.
+
+- **macOS** takes `public.png` as it is and converts `public.tiff` with AppKit's
+  `NSBitmapImageRep`. Preview, Safari and most Cocoa apps put up TIFF. Sizes beyond the
+  decode limits are skipped before converting. Writes offer `public.png` only, not TIFF
+  as well: modern apps read PNG, and a TIFF of a large screenshot would be tens of
+  megabytes. An app that reads only TIFF can't paste a received image.
+- **KDE** reads and offers `image/png` over data-control. Klipper keeps images and
+  re-encodes them, so picking one again from its history can send it once more, as with
+  Win+V.
+
+The rule that a copy is an image only when it has no text applies on both. A file copied
+in Finder syncs its name, not its icon. LibreOffice's picture of copied cells stays text.

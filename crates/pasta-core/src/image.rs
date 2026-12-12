@@ -88,6 +88,17 @@ pub fn decode_limits() -> Limits {
     limits
 }
 
+/// Whether an image of this size is within the decode limits as RGBA, for
+/// adapters that convert with the OS's own decoder (macOS TIFF, #61).
+pub fn fits_decode_limits(width: u64, height: u64) -> bool {
+    let side = u64::from(MAX_SIDE);
+    width > 0
+        && height > 0
+        && width <= side
+        && height <= side
+        && width.saturating_mul(height).saturating_mul(4) <= MAX_DECODE_BYTES
+}
+
 /// A PNG of `png` scaled to fit `max_side`, keeping its aspect ratio; small
 /// images are only re-encoded. `None` if it doesn't decode within the limits.
 pub fn thumbnail(png: &[u8], max_side: u32) -> Option<Vec<u8>> {
@@ -141,6 +152,15 @@ mod tests {
         // Small images aren't scaled up.
         let small = ImageInfo::of(&png(40, 30)).unwrap();
         assert_eq!(png_dimensions(&small.thumbnail.as_ref().unwrap().0), Some((40, 30)));
+    }
+
+    #[test]
+    fn decode_limits_cover_sides_and_memory() {
+        assert!(fits_decode_limits(1920, 1080));
+        assert!(fits_decode_limits(8192, 8192), "exactly 256 MiB of RGBA");
+        assert!(!fits_decode_limits(8192, 8193));
+        assert!(!fits_decode_limits(16_385, 1), "too wide");
+        assert!(!fits_decode_limits(0, 10));
     }
 
     #[test]

@@ -17,8 +17,8 @@ Roadmap: issue #65 · Decisions: [`docs/adr/`](adr/README.md)
 
 | In                                            | Later                                    |
 | --------------------------------------------- | ---------------------------------------- |
-| Text: plain plus HTML / RTF flavors           | Images on macOS and KDE (#61)            |
-| Images (PNG) on Windows (#61, ADR 0018)       |                                          |
+| Text: plain plus HTML / RTF flavors           |                                          |
+| Images (PNG) (#61, ADR 0018)                  |                                          |
 | Live sync between online devices              | Offline catch-up (#62)                   |
 | macOS, Windows, KDE Plasma (CachyOS)          | GNOME (#60), mobile (#63)                |
 | Mac panel: search, rich text, source-app icon | Pinboards, quick paste, Quick Look (#64) |

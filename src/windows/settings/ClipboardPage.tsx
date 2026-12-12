@@ -111,19 +111,16 @@ function SyncSection({ settings }: { settings: SettingsView }) {
           </Button>
         )}
       </Row>
-      {/* Only the Windows clipboard adapter reads and writes images so far (#61). */}
-      {platform === "windows" && (
-        <Row
+      <Row
+        label="Sync images"
+        hint={`Copied images up to ${formatBytes(settings.maxImageBytes)} go to your other devices that can take them, and theirs come here. Off: only text syncs.`}
+      >
+        <Toggle
           label="Sync images"
-          hint={`Copied images up to ${formatBytes(settings.maxImageBytes)} go to your other devices that can take them, and theirs come here. Off: only text syncs.`}
-        >
-          <Toggle
-            label="Sync images"
-            checked={settings.syncImages}
-            onChange={(on) => void action.run(() => setSyncImages(on))}
-          />
-        </Row>
-      )}
+          checked={settings.syncImages}
+          onChange={(on) => void action.run(() => setSyncImages(on))}
+        />
+      </Row>
       {platform !== "macos" && (
         <Row
           label={`Add received items to ${historyName}`}

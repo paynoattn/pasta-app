@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use common::raw;
-use common::{ChainChoice, Peer, PeerBuilder, TestChain, identity, mesh, settle};
+use common::{ChainChoice, Peer, PeerBuilder, TestChain, dial_via, identity, mesh, settle, sync_members};
 use pasta_core::clip::Flavors;
 use pasta_core::device::DeviceId;
 use pasta_core::protocol::Message;
@@ -167,7 +167,9 @@ async fn image_bytes_never_appear_in_logs() {
 
     let a = Peer::start("a").await;
     let b = PeerBuilder::new("b").max_image_bytes(300 * 1024).start().await;
-    mesh(&[&a, &b]).await;
+    // One dial: crossing dials can replace a connection and drop an item already sent on it.
+    sync_members(&[&a, &b]).await;
+    dial_via(&a, b.addr, &b);
     a.wait_connected(1).await;
     b.wait_connected(1).await;
 

@@ -43,6 +43,8 @@ const KLIPPER_SYNC_MIME: &str = "application/x-kde-syncselection";
 const PLAIN_MIMES: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const HTML_MIME: &str = "text/html";
 const RTF_MIMES: &[&str] = &["text/rtf", "application/rtf"];
+/// Images travel as PNG (#61, ADR 0018); Spectacle, Firefox and Qt apps offer it.
+const PNG_MIME: &str = "image/png";
 /// How long a copying app gets to hand over one format.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Larger formats are dropped; the engine's own limit is far lower.
@@ -86,7 +88,13 @@ impl SourceData {
     fn mimes(&self) -> Vec<&'static str> {
         let mut mimes = vec![MARKER_MIME];
         if let Some(flavors) = &self.flavors {
-            mimes.extend_from_slice(PLAIN_MIMES);
+            // An image-only item has no text to offer.
+            if !flavors.plain.is_empty() || flavors.png.is_none() {
+                mimes.extend_from_slice(PLAIN_MIMES);
+            }
+            if flavors.png.is_some() {
+                mimes.push(PNG_MIME);
+            }
             if flavors.html.is_some() {
                 mimes.push(HTML_MIME);
             }
@@ -112,6 +120,8 @@ impl SourceData {
                     flavors.html.as_deref().map(str::as_bytes)
                 } else if RTF_MIMES.contains(&mime) {
                     flavors.rtf.as_deref().map(str::as_bytes)
+                } else if mime == PNG_MIME {
+                    flavors.png.as_ref().map(|png| png.0.as_slice())
                 } else {
                     None
                 }
@@ -268,6 +278,10 @@ impl ClipboardAdapter for KdeClipboard {
         }
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn configure(&self, options: &AdapterOptions) {
         *self.shared.options.write().unwrap_or_else(std::sync::PoisonError::into_inner) = options.clone();
     }
@@ -313,7 +327,7 @@ fn skip_reason(mimes: &[String], options: &AdapterOptions) -> Option<&'static st
     if options.skip_sensitive && has(PASSWORD_HINT_MIME) {
         return Some("marked as a password");
     }
-    if !PLAIN_MIMES.iter().any(|mime| has(mime)) {
+    if !PLAIN_MIMES.iter().any(|mime| has(mime)) && !(options.images && has(PNG_MIME)) {
         return Some("no text");
     }
     None
@@ -334,7 +348,7 @@ fn read_offers(conn: &Connection, shared: &Shared, pending: &mpsc::Receiver<Pend
             match skip_reason(&mimes, &options) {
                 Some(reason) => tracing::debug!(reason, "skipped a clipboard item"),
                 None => {
-                    if let Some(flavors) = read_flavors(conn, &offer, &mimes) {
+                    if let Some(flavors) = read_flavors(conn, &offer, &mimes, options.images) {
                         sink(LocalCopy { flavors, source_app: None });
                     }
                 }
@@ -345,12 +359,24 @@ fn read_offers(conn: &Connection, shared: &Shared, pending: &mpsc::Receiver<Pend
     }
 }
 
-fn read_flavors(conn: &Connection, offer: &ExtDataControlOfferV1, mimes: &[String]) -> Option<Flavors> {
+fn read_flavors(conn: &Connection, offer: &ExtDataControlOfferV1, mimes: &[String], images: bool) -> Option<Flavors> {
     let has = |mime: &str| mimes.iter().any(|m| m == mime);
-    let plain_mime = PLAIN_MIMES.iter().find(|mime| has(mime))?;
-    let plain = decode_text(read_mime(conn, offer, plain_mime)?);
+    // Text that fails to arrive skips the copy; only text that's missing or empty lets an image count.
+    let plain = match PLAIN_MIMES.iter().find(|mime| has(mime)) {
+        Some(mime) => decode_text(read_mime(conn, offer, mime)?),
+        None => String::new(),
+    };
     if plain.is_empty() {
-        return None;
+        // A copy is an image only when it has no text (ADR 0018).
+        if !images || !has(PNG_MIME) {
+            return None;
+        }
+        let png = read_mime(conn, offer, PNG_MIME)?;
+        if !png.starts_with(&pasta_core::image::PNG_SIGNATURE) {
+            tracing::debug!(bytes = png.len(), "skipped an image/png that isn't a PNG");
+            return None;
+        }
+        return Some(Flavors::image(png));
     }
     let html = has(HTML_MIME).then(|| read_mime(conn, offer, HTML_MIME)).flatten().map(decode_text);
     let rtf = RTF_MIMES
@@ -541,7 +567,10 @@ mod tests {
         assert!(skip_reason(&mimes(&["text/plain", KLIPPER_RESTORE_MIME]), &options).is_some());
         assert!(skip_reason(&mimes(&["UTF8_STRING", KLIPPER_SYNC_MIME]), &options).is_some());
         assert_eq!(skip_reason(&mimes(&["text/plain", PASSWORD_HINT_MIME]), &options), Some("marked as a password"));
-        assert_eq!(skip_reason(&mimes(&["image/png"]), &options), Some("no text"));
+        assert_eq!(skip_reason(&mimes(&["image/png"]), &options), None, "an image, read as one");
+        let no_images = AdapterOptions { images: false, ..AdapterOptions::default() };
+        assert_eq!(skip_reason(&mimes(&["image/png"]), &no_images), Some("no text"));
+        assert_eq!(skip_reason(&mimes(&["image/jpeg"]), &options), Some("no text"));
         assert_eq!(skip_reason(&mimes(&["text/plain;charset=utf-8", "text/html"]), &options), None);
         let lax = AdapterOptions { skip_sensitive: false, ..AdapterOptions::default() };
         assert_eq!(skip_reason(&mimes(&["text/plain", PASSWORD_HINT_MIME]), &lax), None);
@@ -564,6 +593,19 @@ mod tests {
         assert_eq!(blank.mimes(), vec![MARKER_MIME, PASSWORD_HINT_MIME]);
         assert_eq!(blank.bytes("text/plain"), None);
         assert_eq!(blank.bytes(PASSWORD_HINT_MIME), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn sources_offer_images_as_png() {
+        let png = pasta_core::image::PNG_SIGNATURE.to_vec();
+        let image = SourceData { flavors: Some(Flavors::image(png.clone())), hint: false };
+        assert_eq!(image.mimes(), vec![MARKER_MIME, PNG_MIME], "no empty text next to an image");
+        assert_eq!(image.bytes(PNG_MIME), Some(png.as_slice()));
+        assert_eq!(image.bytes("text/plain"), Some(&b""[..]), "not offered, and nothing to give");
+
+        let text = SourceData { flavors: Some(Flavors::plain("a")), hint: false };
+        assert!(!text.mimes().contains(&PNG_MIME));
+        assert_eq!(text.bytes(PNG_MIME), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Peer, PeerBuilder, mesh, settle, within};
+use common::{Peer, PeerBuilder, dial_via, settle, sync_members, within};
 use pasta_core::clip::Flavors;
 use pasta_core::wire::Blob;
 
@@ -22,13 +22,20 @@ fn fake_png(len: usize) -> Vec<u8> {
     png
 }
 
+/// A dials B and B dials nobody. When both dial, one connection replaces the other and can
+/// drop an item already sent on it; one connection keeps these tests about images.
+async fn connect(a: &Peer, b: &Peer) {
+    sync_members(&[a, b]).await;
+    dial_via(a, b.addr, b);
+    a.wait_connected(1).await;
+    b.wait_connected(1).await;
+}
+
 #[tokio::test]
 async fn image_copies_arrive_intact_in_parts() {
     let a = Peer::start("a").await;
     let b = Peer::start("b").await;
-    mesh(&[&a, &b]).await;
-    a.wait_connected(1).await;
-    b.wait_connected(1).await;
+    connect(&a, &b).await;
 
     // 600 KiB serialises to several 192 KiB parts, each sealed on its own.
     let png = fake_png(600 * 1024);
@@ -53,9 +60,7 @@ async fn image_copies_arrive_intact_in_parts() {
 async fn a_peer_without_images_gets_the_text_and_no_image_only_items() {
     let a = Peer::start("a").await;
     let b = PeerBuilder::new("b").without_images().start().await;
-    mesh(&[&a, &b]).await;
-    a.wait_connected(1).await;
-    b.wait_connected(1).await;
+    connect(&a, &b).await;
 
     // Image with text: B takes the text, without the image.
     a.clipboard.copy_flavors(Flavors { plain: "caption".into(), html: None, rtf: None, png: Some(Blob(fake_png(64))) });
@@ -76,9 +81,7 @@ async fn a_peer_without_images_gets_the_text_and_no_image_only_items() {
 async fn an_image_over_the_receivers_limit_is_not_applied() {
     let a = Peer::start("a").await;
     let b = PeerBuilder::new("b").max_image_bytes(64 * 1024).start().await;
-    mesh(&[&a, &b]).await;
-    a.wait_connected(1).await;
-    b.wait_connected(1).await;
+    connect(&a, &b).await;
 
     // Within A's 10 MiB, over B's 64 KiB: B reassembles it, refuses it, and stays connected.
     a.clipboard.copy_flavors(Flavors::image(fake_png(600 * 1024)));

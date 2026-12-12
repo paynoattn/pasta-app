@@ -93,8 +93,10 @@ describe("ClipboardPage on Linux", () => {
     // The toggle follows the settings; turning it off also changes what expiry means.
     const toggle = screen.getByRole("switch", { name: "Add received items to Klipper" });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
-    // Image sync is Windows-only so far (#61).
-    expect(screen.queryByRole("switch", { name: "Sync images" })).toBeNull();
+    // Klipper takes images too (#61).
+    expect(screen.getByRole("switch", { name: "Sync images" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
     expect(screen.getByText(/Klipper can't remove a single entry/)).toBeInstanceOf(HTMLElement);
     expect(
       screen.getByText("Clears every received item from the clipboard at once."),

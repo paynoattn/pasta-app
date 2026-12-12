@@ -24,6 +24,8 @@ pub mod mac_native;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod sensitive;
+#[cfg(any(target_os = "macos", test))]
+mod tiff;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod unsupported;
 #[cfg(windows)]
